@@ -45,12 +45,17 @@ export function mountTelegramViewport(app, style = document.documentElement.styl
   events.forEach(event => app.onEvent?.(event, update));
   app.ready?.();
   app.expand?.();
+  // Telegram (Bot API 7.7+) treats a downward swipe as "collapse the app". The date drum and long
+  // lists scroll downwards, so the app keeps those swipes; the header still closes it.
+  const swipes = Boolean(app.isVersionAtLeast?.('7.7') && app.disableVerticalSwipes);
+  if (swipes) app.disableVerticalSwipes();
   if (app.isVersionAtLeast?.('6.1')) {
     app.setHeaderColor?.('#f7f3eb');
     app.setBackgroundColor?.('#f7f3eb');
   }
   return () => {
     events.forEach(event => app.offEvent?.(event, update));
+    if (swipes) app.enableVerticalSwipes?.();
     previous.forEach((value, name) => value ? style.setProperty(name, value) : style.removeProperty(name));
   };
 }

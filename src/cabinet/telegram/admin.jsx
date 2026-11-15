@@ -209,7 +209,7 @@ export function RecordForm() {
   const todayIso = today();
   const performedOn = performed ?? existing?.performed_on ?? todayIso;
   // Quick choices: the performed date offers today/yesterday; next dates count from the performed date.
-  const performedQuick = [{ label: 'Bugun', value: todayIso }, { label: 'Kecha', value: addDays(todayIso, -1) }];
+  const performedQuick = [{ label: 'Bugun', value: todayIso }, { label: 'Kecha', value: addDays(todayIso, -1) }, { label: '1 oy oldin', value: addMonths(todayIso, -1) }, { label: '6 oy oldin', value: addMonths(todayIso, -6) }, { label: '1 yil oldin', value: addMonths(todayIso, -12) }];
   const clearError = name => setErrors(current => (current[name] ? { ...current, [name]: undefined } : current));
   const nextQuick = [{ label: '+3 oy', value: addMonths(performedOn, 3) }, { label: '+6 oy', value: addMonths(performedOn, 6) }, { label: '+1 yil', value: addMonths(performedOn, 12) }];
   const submit = async event => {

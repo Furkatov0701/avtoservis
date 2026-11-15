@@ -1,5 +1,14 @@
 # Avto ilovasi — qarorlar va bosqichlar
 
+## O‘tgan sanalarni kiritish — 2026-11-15
+
+- Telefonda baraban orqaga (oldingi yillarga) aylanmas edi: Telegram pastga
+  surishni «ilovani yig‘ish» deb qabul qilardi. Ilova endi
+  `disableVerticalSwipes()` chaqiradi (Bot API 7.7+); yopish tepadagi tugma orqali.
+- Yil ustuni 20 yil orqaga va 5 yil oldinga; bajarilgan sana uchun tezkor
+  tugmalar: Bugun, Kecha, 1 oy oldin, 6 oy oldin, 1 yil oldin.
+- Xizmat yozuvlarini hamon faqat admin kiritadi (2026-11-06 qarori o‘zgarmadi).
+
 ## Ma’lumotlarni tahrirlash va o‘chirish — 2026-11-12
 
 - Xato kiritilishi mumkin bo‘lgan joylarda ✏️ belgisi bor: mijozning mashina

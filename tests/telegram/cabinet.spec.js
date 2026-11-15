@@ -475,6 +475,34 @@ test('admin: corrects or deletes a customer and a car', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('admin: a service done years ago can be entered (past year, month and day)', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  const state = { role: 'admin', profile: { firstName: 'Bosh', lastName: 'Admin' }, customer: null, customers: [{ id: ids(11), first_name: 'Paloncha', last_name: 'Palonchayev', phone: '+998900000000', linked: true }], vehicles: [malibu()] };
+  const calls = await api(page, state);
+  await sdk(page); await page.goto('/app/');
+  await page.getByRole('link', { name: 'Mashinalar' }).click();
+  await page.getByRole('button', { name: /MALIBU 2/ }).click();
+  await page.getByRole('link', { name: 'Motor moyi: 8 kun kechikdi' }).click();
+  await page.getByRole('link', { name: 'Ma’lumot kiritish' }).click();
+  // Quick choices go back in time too.
+  await page.getByRole('button', { name: /^Bajarilgan sana:/ }).click();
+  for (const label of ['Bugun', 'Kecha', '1 oy oldin', '6 oy oldin', '1 yil oldin']) await expect(page.getByRole('dialog').getByRole('button', { name: label, exact: true })).toBeVisible();
+  // The year drum reaches twenty years back.
+  await expect(page.getByRole('dialog').getByRole('listbox', { name: 'Yil' }).getByRole('option', { name: String(Y - 20), exact: true })).toHaveCount(1);
+  await page.screenshot({ path: `${SHOTS}/admin-sana-otgan.png` });
+  await spinTo(page, `${Y - 6}-03-15`);
+  await expect(page.getByRole('button', { name: `Bajarilgan sana: 15 MART ${Y - 6}` })).toBeVisible();
+  // "+6 oy" counts from the chosen past date.
+  await page.getByRole('button', { name: /^Keyingi almashtirish sanasi:/ }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '+6 oy' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Tanlash' }).click();
+  await expect(page.getByRole('button', { name: `Keyingi almashtirish sanasi: 15 SENTABR ${Y - 6}` })).toBeVisible();
+  await page.getByRole('button', { name: 'Saqlash' }).click();
+  await expect(page.locator('.tg-hist')).toHaveCount(2);
+  expect(calls.find(call => call.action === 'admin-create-service-record').record).toMatchObject({ performedOn: `${Y - 6}-03-15`, nextDueOn: `${Y - 6}-09-15` });
+  expect(errors).toEqual([]);
+});
+
 test('customer pages cannot open admin screens, even by URL', async ({ page }) => {
   const state = { role: 'user', profile: { firstName: 'A' }, customer: { id: ids(11), firstName: 'A', lastName: '', phone: '+998901234567' }, customers: [], vehicles: [] };
   const calls = await api(page, state);

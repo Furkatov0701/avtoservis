@@ -80,7 +80,8 @@ function Sheet({ title, value, start, quick, clearable, onPick, onClose }) {
   const titleId = useId();
   const sheetRef = useRef(null);
   const thisYear = new Date().getFullYear();
-  const years = Array.from({ length: 16 }, (_, i) => thisYear - 10 + i);
+  // Twenty years back, so a service done long ago can still be entered; five years ahead for next dates.
+  const years = Array.from({ length: 26 }, (_, i) => thisYear - 20 + i);
   if (!years.includes(date.y)) { years.push(date.y); years.sort((a, b) => a - b); }
   const maxDay = daysInMonth(date.y, date.m);
   const days = Array.from({ length: maxDay }, (_, i) => String(i + 1));

@@ -7,7 +7,7 @@ async function sdk(page, inside = true) {
       initDataUnsafe: { user: { id: 123, first_name: 'ForgedAdmin', role: 'admin' } },
       viewportStableHeight: 760, safeAreaInset: { top: 20, bottom: 10 }, contentSafeAreaInset: { top: 40 },
       isVersionAtLeast: () => true,
-      ready: () => sdkCalls.push('ready'), expand: () => sdkCalls.push('expand'), close: () => { window.closeCalls = (window.closeCalls || 0) + 1; }, setHeaderColor() {}, setBackgroundColor() {},
+      ready: () => sdkCalls.push('ready'), expand: () => sdkCalls.push('expand'), disableVerticalSwipes: () => sdkCalls.push('noSwipeClose'), enableVerticalSwipes: () => sdkCalls.push('swipeClose'), close: () => { window.closeCalls = (window.closeCalls || 0) + 1; }, setHeaderColor() {}, setBackgroundColor() {},
       onEvent: (name, fn) => { telegramEvents[name] = fn; }, offEvent: name => { delete telegramEvents[name]; },
       BackButton: { show: () => { window.backVisible = true; }, hide: () => { window.backVisible = false; }, onClick: fn => backCallbacks.add(fn), offClick: fn => backCallbacks.delete(fn) }
     }};` }));
@@ -33,7 +33,7 @@ test('Telegram viewport and back button work; unverified initData never unlocks 
   await page.getByRole('button', { name: 'Ilovani yopish' }).click();
   expect(await page.evaluate(() => closeCalls)).toBe(1);
   await expect(page.locator('body')).not.toContainText('ForgedAdmin');
-  expect(await page.evaluate(() => sdkCalls)).toEqual(['ready', 'expand']);
+  expect(await page.evaluate(() => sdkCalls)).toEqual(['ready', 'expand', 'noSwipeClose']);
   expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--avto-tg-height'))).toBe('760px');
   await page.getByRole('link', { name: 'Yordam', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Qanday foydalaniladi?' })).toBeVisible();
