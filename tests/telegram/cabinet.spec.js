@@ -158,7 +158,8 @@ test('admin: home, customers table, adding a customer, a car and a tire record',
 
   // Home: promotion only, five icon-only menu items, no back button.
   await expect(page.getByText('15 % — AKSIYA')).toBeVisible();
-  await expect(page.locator('.tg-role')).toHaveText('Admin');
+  // The header shows the first name instead of "Admin".
+  await expect(page.locator('.tg-role')).toHaveText('Bosh');
   await expect(page.getByRole('button', { name: 'Orqaga qaytish' })).toHaveCount(0);
   await expect(page.locator('.tg-nav a')).toHaveCount(5);
   await expect(page.locator('.tg-stats')).toContainText('10MIJOZ');
@@ -317,7 +318,7 @@ test('customer: cars, sections, service dates, tires, profile and editing', asyn
   const state = { role: 'user', profile: { firstName: 'Paloncha', lastName: '' }, customer: { id: ids(11), firstName: 'Paloncha', lastName: 'Palonchayev', phone: '+998909999999' }, customers: [], vehicles: [malibu(), second] };
   const calls = await api(page, state);
   await sdk(page); await page.goto('/app/');
-  await expect(page.locator('.tg-role')).toHaveText('User');
+  await expect(page.locator('.tg-role')).toHaveText('Paloncha');
   // Customers have no customer list: the third menu item is their profile.
   await expect(page.getByRole('link', { name: 'Mijozlar' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Profil' }).first()).toBeVisible();
@@ -503,6 +504,31 @@ test('admin: a service done years ago can be entered (past year, month and day)'
   expect(errors).toEqual([]);
 });
 
+test('menu: a car opens its sections under Mashinalar; Market shows "Tez kunda!!"; header shows the first name', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  const second = { ...malibu(), id: ids(2), model: 'Cobalt', plate: '01A123BC', service_records: [] };
+  const state = { role: 'user', profile: { firstName: 'Alisher', lastName: 'Navoiy' }, customer: { id: ids(11), firstName: 'Alisher', lastName: 'Navoiy', phone: '+998909999999' }, customers: [], vehicles: [malibu(), second] };
+  await api(page, state); await sdk(page); await page.goto('/app/');
+  await expect(page.locator('.tg-role')).toHaveText('Alisher');
+  const nav = page.getByRole('navigation', { name: 'Asosiy menyu' });
+  await expect(nav.getByRole('link')).toHaveText(['Bosh', 'Mashina', 'Profil', 'Market', 'Sozlama']);
+  await nav.getByRole('link', { name: 'Mashinalar' }).click();
+  await page.locator('.tg-grid').getByRole('button', { name: /MALIBU 2/ }).click();
+  // The sections belong to the car: "Mashina" stays the active menu item.
+  await expect(page.locator('.tg-svc')).toHaveCount(4);
+  await expect(nav.getByRole('link', { name: 'Mashinalar' })).toHaveAttribute('aria-current', 'page');
+  await page.screenshot({ path: `${SHOTS}/menyu-mashina-bolimlar.png` });
+  await page.getByRole('link', { name: 'Antifriz: 180 kun qoldi' }).click();
+  await expect(nav.getByRole('link', { name: 'Mashinalar' })).toHaveAttribute('aria-current', 'page');
+  await nav.getByRole('link', { name: 'Market' }).click();
+  await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible();
+  await expect(page.getByText('Tez kunda!!')).toBeVisible();
+  await expect(nav.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');
+  await page.screenshot({ path: `${SHOTS}/market.png` });
+  for (const width of [320, 390]) { await page.setViewportSize({ width, height: 800 }); expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true); }
+  expect(errors).toEqual([]);
+});
+
 test('customer pages cannot open admin screens, even by URL', async ({ page }) => {
   const state = { role: 'user', profile: { firstName: 'A' }, customer: { id: ids(11), firstName: 'A', lastName: '', phone: '+998901234567' }, customers: [], vehicles: [] };
   const calls = await api(page, state);
@@ -528,7 +554,7 @@ test('first visit: registration without a password links the account through the
   expect(await page.evaluate(() => contactRequests)).toBe(0);
   await page.getByLabel('Familiya *').fill('Valiyev');
   await page.getByRole('button', { name: 'Ro‘yxatdan o‘tish' }).click();
-  await expect(page.locator('.tg-role')).toHaveText('User', { timeout: 15000 });
+  await expect(page.locator('.tg-role')).toHaveText('Ali', { timeout: 15000 });
   expect(await page.evaluate(() => contactRequests)).toBe(1);
   expect(calls.find(call => call.action === 'customer-update-profile').profile).toEqual({ firstName: 'Ali', lastName: 'Valiyev' });
 });

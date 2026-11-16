@@ -7,7 +7,7 @@ import { loadTelegramSession, telegramRequest } from './api';
 import { CabinetContext, useCabinet } from './context';
 import { BottomNav, Empty, Header, Icon, PrimaryButton } from './ui';
 import { initials } from './format';
-import { Home, Vehicles, Sections, ServiceDetail, Profile, Settings, Help, NotFound } from './pages';
+import { Home, Vehicles, Sections, ServiceDetail, Market, Profile, Settings, Help, NotFound } from './pages';
 import { Customers, CustomerForm, VehicleForm, RecordForm } from './admin';
 import { Register, ProfileEdit } from './customer';
 import './telegram.css';
@@ -18,14 +18,14 @@ const adminMenu = [
   { to: '/', icon: 'home', label: 'Bosh sahifa', short: 'Bosh' },
   { to: '/mashinalar', icon: 'car', label: 'Mashinalar', short: 'Mashina' },
   { to: '/mijozlar', icon: 'people', label: 'Mijozlar', short: 'Mijozlar' },
-  { to: '/bolimlar', icon: 'layers', label: 'Bo‘limlar', short: 'Bo‘limlar' },
+  { to: '/market', icon: 'shop', label: 'Market', short: 'Market' },
   { to: '/sozlamalar', icon: 'settings', label: 'Sozlamalar', short: 'Sozlama' },
 ];
 const userMenu = [
   { to: '/', icon: 'home', label: 'Bosh sahifa', short: 'Bosh' },
   { to: '/mashinalar', icon: 'car', label: 'Mashinalar', short: 'Mashina' },
   { to: '/profil', icon: 'people', label: 'Profil', short: 'Profil' },
-  { to: '/bolimlar', icon: 'layers', label: 'Bo‘limlar', short: 'Bo‘limlar' },
+  { to: '/market', icon: 'shop', label: 'Market', short: 'Market' },
   { to: '/sozlamalar', icon: 'settings', label: 'Sozlamalar', short: 'Sozlama' },
 ];
 
@@ -170,9 +170,11 @@ function Gate({ admin = false, chrome = true, nav = true, children }) {
   if (admin && role !== 'admin') return <NotFound />;
   if (!chrome) return children;
   const menu = role === 'admin' ? adminMenu : userMenu;
-  const active = '/' + location.pathname.split('/')[1];
+  // A vehicle's sections belong to Mashinalar: the car menu item stays highlighted there.
+  const section = location.pathname.split('/')[1];
+  const active = section === 'bolimlar' ? '/mashinalar' : `/${section}`;
   const person = role === 'admin' ? session.data.profile : session.data.customer || session.data.profile;
-  return <div className={`tg-shell ${nav ? 'with-nav' : ''}`}><Header role={role} showBack={location.pathname !== '/'} onBack={goBack} initials={initials(person)} />{children}{nav && <BottomNav items={menu} active={active} />}</div>;
+  return <div className={`tg-shell ${nav ? 'with-nav' : ''}`}><Header role={role} name={person?.firstName ?? person?.first_name} showBack={location.pathname !== '/'} onBack={goBack} initials={initials(person)} />{children}{nav && <BottomNav items={menu} active={active} />}</div>;
 }
 
 export function startTelegram() {
@@ -190,6 +192,7 @@ export function startTelegram() {
     { path: '/bolimlar/:serviceId', element: <Gate><ServiceDetail /></Gate> },
     { path: '/bolimlar/:serviceId/yangi', element: <Gate admin chrome={false}><RecordForm /></Gate> },
     { path: '/bolimlar/:serviceId/:recordId/tahrir', element: <Gate admin chrome={false}><RecordForm /></Gate> },
+    { path: '/market', element: <Gate><Market /></Gate> },
     { path: '/profil', element: <Gate nav={false}><Profile /></Gate> },
     { path: '/profil/tahrir', element: <Gate chrome={false}><ProfileEdit /></Gate> },
     { path: '/sozlamalar', element: <Gate><Settings /></Gate> },

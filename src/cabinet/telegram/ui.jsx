@@ -7,6 +7,7 @@ const paths = {
   home: <path d="M4 10.5 12 4l8 6.5V20h-5v-5H9v5H4z" />,
   car: <><path d="M4.5 15.5V12l1.8-4.6A2 2 0 0 1 8.2 6h7.6a2 2 0 0 1 1.9 1.4l1.8 4.6v3.5" /><path d="M3.5 12h17v4.5h-17zM6 16.5v2.5m12-2.5v2.5" /><circle cx="7.5" cy="14.2" r=".6" /><circle cx="16.5" cy="14.2" r=".6" /></>,
   people: <><circle cx="12" cy="8" r="3.6" /><path d="M5 20c.6-3.9 3.1-6 7-6s6.4 2.1 7 6" /></>,
+  shop: <><path d="M4 9.5 5.6 4.5h12.8L20 9.5" /><path d="M4 9.5a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.3 0" /><path d="M5.5 12.2v7.3h13v-7.3M10 19.5v-4.6h4v4.6" /></>,
   layers: <><path d="m12 4 8.5 4.5L12 13 3.5 8.5z" /><path d="m3.5 12.5 8.5 4.5 8.5-4.5M3.5 16.5 12 21l8.5-4.5" /></>,
   settings: <><circle cx="12" cy="12" r="3" /><path d="M12 2.8v2.4m0 13.6v2.4m9.2-9.2h-2.4M5.2 12H2.8m15.7-6.5-1.7 1.7M7.2 16.8l-1.7 1.7m13 0-1.7-1.7M7.2 7.2 5.5 5.5" /><circle cx="12" cy="12" r="6.6" /></>,
   back: <path d="M19 12H5m6-6-6 6 6 6" />,
@@ -34,10 +35,12 @@ export function Icon({ name, size = 22, className = '' }) {
   return <svg className={`tg-icon ${className}`} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] || paths.layers}</svg>;
 }
 
-export function Header({ role, showBack, onBack, initials }) {
+// The header greets the user by first name only: "Alisher Navoiy" -> "Alisher".
+export function Header({ role, name, showBack, onBack, initials }) {
+  const first = (name || '').trim().split(/\s+/)[0];
   return <header className="tg-header"><div className="tg-header-bar">
     {showBack ? <button type="button" className="tg-back" onClick={onBack} aria-label="Orqaga qaytish"><Icon name="back" size={20} /></button> : <span className="tg-back-spacer" />}
-    <strong className="tg-role">{role === 'admin' ? 'Admin' : 'User'}</strong>
+    <strong className="tg-role">{first || (role === 'admin' ? 'Admin' : 'Mijoz')}</strong>
     <Link className="tg-avatar" to="/profil" aria-label="Profil">{initials}</Link>
   </div></header>;
 }

@@ -1,5 +1,14 @@
 # Avto ilovasi — qarorlar va bosqichlar
 
+## Menyu: Market va ism — 2026-11-16
+
+- Mashina bosilganda uning bo‘limlari (Balonlar, Motor moyi, Tonirovka,
+  Antifriz) Mashinalar qismida ochiladi; menyuda «Mashina» faol bo‘lib turadi.
+- Menyudagi to‘rtinchi band endi «Market» (sotuv uchun); hozircha faqat
+  «Tez kunda!!» kartasi, hech qanday ma’lumot yo‘q.
+- Sarlavhada «Admin/User» o‘rniga foydalanuvchining birinchi ismi
+  («Alisher Navoiy» → «Alisher»). Ism bo‘lmasa — «Admin» yoki «Mijoz».
+
 ## O‘tgan sanalarni kiritish — 2026-11-15
 
 - Telefonda baraban orqaga (oldingi yillarga) aylanmas edi: Telegram pastga

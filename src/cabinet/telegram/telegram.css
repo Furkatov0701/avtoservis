@@ -42,7 +42,7 @@ html:has(.tg-app) { background: var(--sand-bg); }
 .tg-header-bar { display: flex; align-items: center; gap: 10px; min-height: 54px; padding: 6px 8px 6px 7px; border: 1px solid var(--sand-line); border-radius: var(--tg-radius); background: var(--sand-card); box-shadow: var(--tg-shadow); }
 .tg-back, .tg-back-spacer { width: 38px; height: 38px; flex-shrink: 0; }
 .tg-back { display: grid; place-items: center; padding: 0; border: 1px solid var(--sand-line); border-radius: 11px; color: var(--t900); background: var(--sand-card); }
-.tg-role { flex: 1; text-align: right; font-size: 18px; font-weight: 800; letter-spacing: -.2px; color: var(--tg-ink); }
+.tg-role { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-size: 18px; font-weight: 800; letter-spacing: -.2px; color: var(--tg-ink); }
 .tg-avatar { display: grid; place-items: center; width: 38px; height: 38px; flex-shrink: 0; border-radius: 50%; background: var(--sand-acc); color: var(--t900); font-size: 13px; font-weight: 800; text-decoration: none; }
 .tg-avatar.big { width: 44px; height: 44px; font-size: 14px; }
 
@@ -330,3 +330,7 @@ html:has(.tg-app) { background: var(--sand-bg); }
 @media (prefers-reduced-motion: reduce) { .tg-sheet, .tg-sheet-dim { animation: none; } }
 
 .tg-error-code { display: block; margin-top: 10px; color: var(--tg-muted); font-size: 11px; font-weight: 600; }
+.tg-market { min-height: calc(var(--avto-tg-height, 100vh) - 190px); display: grid; place-items: center; }
+.tg-soon { display: grid; justify-items: center; gap: 10px; width: 100%; padding: 34px 20px; border: 1px solid var(--sand-line); border-radius: 22px; background: var(--sand-card); box-shadow: var(--tg-shadow); text-align: center; }
+.tg-soon h1 { margin: 6px 0 0; color: var(--t900); font-size: 22px; font-weight: 800; letter-spacing: .3px; }
+.tg-soon p { margin: 0; padding: 8px 18px; border-radius: 999px; background: var(--sand-acc); color: var(--t900); font-size: 18px; font-weight: 800; letter-spacing: .4px; }

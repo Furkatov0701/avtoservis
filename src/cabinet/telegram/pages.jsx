@@ -178,6 +178,11 @@ export function ServiceDetail() {
   </section>;
 }
 
+// Market: sales will live here later; for now only the "coming soon" card.
+export function Market() {
+  return <section className="tg-page tg-market"><div className="tg-soon"><span className="tg-duo big" aria-hidden="true"><Icon name="shop" size={30} /></span><h1>Market</h1><p>Tez kunda!!</p></div></section>;
+}
+
 export function Profile() {
   const { role, session, app } = useCabinet();
   const loaded = useVehiclesLoaded();
