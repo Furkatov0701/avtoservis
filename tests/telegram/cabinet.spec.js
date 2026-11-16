@@ -529,6 +529,33 @@ test('menu: a car opens its sections under Mashinalar; Market shows "Tez kunda!!
   expect(errors).toEqual([]);
 });
 
+test('menu: with a single car, tapping it opens its sections too (customer and admin)', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  const state = { role: 'user', profile: { firstName: 'Ali', lastName: '' }, customer: { id: ids(11), firstName: 'Ali', lastName: 'Valiyev', phone: '+998909999999' }, customers: [], vehicles: [malibu()] };
+  await api(page, state); await sdk(page); await page.goto('/app/');
+  const nav = page.getByRole('navigation', { name: 'Asosiy menyu' });
+  await nav.getByRole('link', { name: 'Mashinalar' }).click();
+  await expect(page.locator('.tg-grid').getByRole('button')).toHaveCount(1);
+  await page.locator('.tg-grid').getByRole('button', { name: /MALIBU 2/ }).click();
+  await expect(page.locator('.tg-svc')).toHaveCount(4);
+  await expect(page.locator('.tg-hero')).toContainText('MALIBU 2');
+  // Back, and the car opens its sections again.
+  await page.evaluate(() => [...backCallbacks].forEach(fn => fn()));
+  await page.locator('.tg-grid').getByRole('button', { name: /MALIBU 2/ }).click();
+  await expect(page.locator('.tg-svc')).toHaveCount(4);
+  expect(errors).toEqual([]);
+});
+
+test('menu: admin taps one of the cars and gets that car\'s sections', async ({ page }) => {
+  const second = { ...malibu(), id: ids(2), model: 'Cobalt', plate: '01A123BC', service_records: [] };
+  const state = { role: 'admin', profile: { firstName: 'Bosh', lastName: 'Admin' }, customer: null, customers: [{ id: ids(11), first_name: 'Paloncha', last_name: 'Palonchayev', phone: '+998900000000', linked: true }], vehicles: [malibu(), second] };
+  await api(page, state); await sdk(page); await page.goto('/app/');
+  await page.getByRole('navigation', { name: 'Asosiy menyu' }).getByRole('link', { name: 'Mashinalar' }).click();
+  await page.getByRole('button', { name: /COBALT/ }).click();
+  await expect(page.locator('.tg-context')).toContainText('COBALT');
+  await expect(page.locator('.tg-svc')).toHaveCount(4);
+});
+
 test('customer pages cannot open admin screens, even by URL', async ({ page }) => {
   const state = { role: 'user', profile: { firstName: 'A' }, customer: { id: ids(11), firstName: 'A', lastName: '', phone: '+998901234567' }, customers: [], vehicles: [] };
   const calls = await api(page, state);
