@@ -8,7 +8,7 @@ import { CabinetContext, useCabinet } from './context';
 import { BottomNav, Empty, Header, Icon, PrimaryButton } from './ui';
 import { initials } from './format';
 import { Home, Vehicles, Sections, ServiceDetail, Market, Profile, Settings, Help, NotFound } from './pages';
-import { Customers, CustomerForm, VehicleForm, RecordForm } from './admin';
+import { Customers, CustomerForm, VehicleForm, RecordForm, StaffManager } from './admin';
 import { Register, ProfileEdit } from './customer';
 import './telegram.css';
 
@@ -195,6 +195,7 @@ export function startTelegram() {
     { path: '/market', element: <Gate><Market /></Gate> },
     { path: '/profil', element: <Gate nav={false}><Profile /></Gate> },
     { path: '/profil/tahrir', element: <Gate chrome={false}><ProfileEdit /></Gate> },
+    { path: '/profil/adminlar', element: <Gate admin nav={false}><StaffManager /></Gate> },
     { path: '/sozlamalar', element: <Gate><Settings /></Gate> },
     { path: '/yordam', element: <Help /> },
     { path: '*', element: <NotFound /> },

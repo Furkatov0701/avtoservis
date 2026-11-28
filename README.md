@@ -137,8 +137,15 @@ Testlar Telegram initData tekshiruvi, Edge Function xavfsizligi, admin ruxsatlar
 2. `supabase/dashboard/telegram-bot.ts`ni `telegram-bot` funksiyasiga qo‘yib Deploy qiling.
 3. `npm run build:telegram` buildini GitHub Pages’ga nashr qiling.
 
+## Eslatmalarni yoqish (2026-11-28)
+
+1. SQL Editor’da `supabase/migrations/202611280001_reminders_and_staff.sql`.
+2. `supabase/dashboard/telegram-bot.ts`ni `telegram-bot` funksiyasiga qo‘yib Deploy.
+3. SQL Editor’da `supabase/reminder-cron.sql` (har kuni 9:00 Toshkent).
+4. `npm run build:telegram` buildini GitHub Pages’ga nashr qilish.
+
 ## Qolgan rivojlantirish ishlari
 
-- Xizmat yozuvini tahrirlash va arxivlash.
-- Keyingi xizmat sanasi bo‘yicha Telegram eslatmalari.
-- Admin uchun mijoz kartasini tahrirlash.
+- Market bo‘limi (katalog va buyurtma).
+- Navbatga yozilish.
+- Xizmat narxi va oylik hisobot.

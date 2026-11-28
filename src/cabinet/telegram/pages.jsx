@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { TireArt } from '../Icon';
 import { useCabinet } from './context';
-import { EditLink, Empty, Failure, Icon, Pill, PlateBadge, SearchBar, ServiceRow, VehicleHero } from './ui';
+import { EditLink, Empty, Failure, Icon, Notice, Pill, PlateBadge, SearchBar, ServiceRow, Switch, VehicleHero } from './ui';
 import { dueStatus, ODOMETER_SERVICES, formatDayLong, formatDayShort, formatKm, formatPhone, formatRange, fullName, initials, recordsFor, serviceById, services, serviceStatuses, tireWheels, vehicleName, worstStatus } from './format';
 
 const normalize = value => (value || '').toLocaleLowerCase('uz').replace(/\s+/g, '');
@@ -197,14 +197,37 @@ export function Profile() {
       {customer?.phone && <p className="tg-profile-row"><Icon name="phone" size={19} /><span>{formatPhone(customer.phone)}</span></p>}
       <Link className="tg-edit" to="/profil/tahrir"><Icon name="edit" size={18} /> TAHRIRLASH</Link>
     </>}
+    {role === 'admin' && <Link className="tg-row tg-set tg-staff-link" to="/profil/adminlar" aria-label="Admin qo‘shish"><span className="tg-duo"><Icon name="staff" size={22} /></span><span className="tg-row-text"><strong>Admin qo‘shish</strong><small>Adminlarni boshqarish</small></span><Icon name="right" size={20} className="tg-chev" /></Link>}
     <button type="button" className="tg-logout" onClick={() => app?.close?.()}><Icon name="logout" size={18} /> CHIQISH</button>
   </article></section>;
+}
+
+// Bot messages: customers get service reminders, administrators a morning call list.
+function NotificationSetting() {
+  const { role, session, request, refreshSession } = useCabinet();
+  const admin = role === 'admin';
+  const saved = admin ? session.data.digestEnabled !== false : session.data.customer?.remindersEnabled !== false;
+  const [checked, setChecked] = useState(saved);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState('');
+  useEffect(() => { setChecked(saved); }, [saved]);
+  const change = async next => {
+    setChecked(next); setBusy(true); setFailure('');
+    try { await request(admin ? 'admin-set-digest' : 'customer-set-reminders', { enabled: next }); await refreshSession(); }
+    catch { setChecked(!next); setFailure('Sozlamani saqlab bo‘lmadi. Qayta urinib ko‘ring.'); }
+    finally { setBusy(false); }
+  };
+  const title = admin ? 'Kunlik hisobot' : 'Eslatmalar';
+  const text = admin ? 'Har kuni 9:00 da botga qo‘ng‘iroq ro‘yxati' : 'Xizmat sanasi yaqinlashganda bot xabar yuboradi';
+  return <><div className="tg-row tg-set"><span className="tg-duo"><Icon name="bell" size={22} /></span><span className="tg-row-text"><strong>{title}</strong><small>{text}</small></span><Switch checked={checked} onChange={change} busy={busy} label={title} /></div>
+    <Notice kind="error">{failure}</Notice></>;
 }
 
 export function Settings() {
   const { app } = useCabinet();
   const bot = (import.meta.env.VITE_TELEGRAM_BOT_USERNAME || '').replace(/^@/, '');
   return <section className="tg-page"><h1 className="tg-title">Sozlamalar</h1><div className="tg-rows">
+    <NotificationSetting />
     <Link className="tg-row tg-set" to="/yordam"><span className="tg-duo"><Icon name="help" size={22} /></span><span className="tg-row-text"><strong>Yordam</strong><small>Ilovadan foydalanish</small></span><Icon name="right" size={20} className="tg-chev" /></Link>
     {bot && <a className="tg-row tg-set" href={`https://t.me/${bot}`} rel="noopener noreferrer"><span className="tg-duo"><Icon name="send" size={22} /></span><span className="tg-row-text"><strong>Servis boti</strong><small>@{bot}</small></span><Icon name="right" size={20} className="tg-chev" /></a>}
     <button type="button" className="tg-row tg-set" onClick={() => app?.close?.()}><span className="tg-duo"><Icon name="logout" size={22} /></span><span className="tg-row-text"><strong>Chiqish</strong><small>Ilovani yopish</small></span><Icon name="right" size={20} className="tg-chev" /></button>

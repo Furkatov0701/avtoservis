@@ -29,6 +29,8 @@ const paths = {
   clock: <><circle cx="12" cy="12" r="8.6" /><path d="M12 7.5V12l3 2" /></>,
   send: <><path d="m4 12 16-7-6 16-3-6z" /><path d="m11 15 9-10" /></>,
   right: <path d="m9 6 6 6-6 6" />,
+  bell: <><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0" /></>,
+  staff: <><circle cx="10" cy="8" r="3.6" /><path d="M3.5 20c.6-3.9 3-6 6.5-6 1.6 0 3 .4 4.1 1.2" /><path d="M18 14v6m-3-3h6" /></>,
 };
 
 export function Icon({ name, size = 22, className = '' }) {
@@ -72,6 +74,11 @@ export function VehicleHero({ vehicle, editTo }) {
 // Pencil button next to data that may have been typed wrong.
 export function EditLink({ to, label, className = '', state, size = 16 }) {
   return <Link className={`tg-edit-ic ${className}`} to={to} state={state} aria-label={label}><Icon name="edit" size={size} /></Link>;
+}
+
+// On/off switch for a settings row.
+export function Switch({ checked, onChange, label, busy }) {
+  return <button type="button" role="switch" aria-checked={checked} aria-label={label} className={`tg-switch ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)} disabled={busy}><i /></button>;
 }
 
 // "Delete" link that asks once more before doing anything irreversible.

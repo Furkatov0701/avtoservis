@@ -60,3 +60,40 @@ test('phone_normalized matches differently typed numbers without changing stored
     assert.equal((await db.query(`select phone_normalized from customers where first_name = 'D'`)).rows[0].phone_normalized, '998970001122');
   } finally { await db.close(); }
 });
+
+test('reminder migration: switches default on, reminders are unique per stage and due date, secret is server-only', async () => {
+  const db = new PGlite();
+  try {
+    await db.exec('create role anon; create role authenticated; create role service_role bypassrls;');
+    for (const file of ['202611080001_telegram_customers_and_service_records.sql', '202611080002_service_staff.sql', '202611110001_customer_phone_link.sql', '202611280001_reminders_and_staff.sql']) {
+      await db.exec((await readFile(new URL(`../supabase/migrations/${file}`, import.meta.url), 'utf8')).replace('create extension if not exists pgcrypto;', ''));
+    }
+    await db.exec(`insert into telegram_profiles(telegram_user_id) values (5);
+      insert into customers(first_name, phone, telegram_user_id) values ('A', '+998901234567', 5);
+      insert into service_staff(telegram_user_id, role) values (5, 'admin');
+      insert into vehicles(customer_id, model, plate) select id, 'Malibu', '30A123BC' from customers;
+      insert into service_records(vehicle_id, service_type, performed_on, next_due_on) select id, 'engine_oil', '2026-01-01', '2026-06-01' from vehicles;`);
+    assert.equal((await db.query('select reminders_enabled from customers')).rows[0].reminders_enabled, true);
+    assert.equal((await db.query('select digest_enabled from service_staff')).rows[0].digest_enabled, true);
+    const record = (await db.query('select id from service_records')).rows[0].id;
+    await db.query(`insert into service_reminders(record_id, stage, due_on) values ($1, 'week', '2026-06-01')`, [record]);
+    await assert.rejects(db.query(`insert into service_reminders(record_id, stage, due_on) values ($1, 'week', '2026-06-01')`, [record]), /duplicate key/);
+    await db.query(`insert into service_reminders(record_id, stage, due_on) values ($1, 'week', '2026-07-01')`, [record]);
+    await assert.rejects(db.query(`insert into service_reminders(record_id, stage, due_on) values ($1, 'month', '2026-07-01')`, [record]), /check constraint/);
+    const secret = (await db.query(`select value from avto_internal_secrets where name = 'reminder_cron'`)).rows[0].value;
+    assert.match(secret, /^[0-9a-f]{64}$/);
+    // Running the migration again keeps the secret, so the scheduled job keeps working.
+    await db.exec(await readFile(new URL('../supabase/migrations/202611280001_reminders_and_staff.sql', import.meta.url), 'utf8'));
+    assert.equal((await db.query(`select value from avto_internal_secrets`)).rows[0].value, secret);
+    for (const role of ['anon', 'authenticated']) {
+      await db.exec('begin');
+      try {
+        await db.exec(`set local role ${role}`);
+        await assert.rejects(db.query('select value from avto_internal_secrets'), /permission denied/);
+      } finally { await db.exec('rollback'); }
+    }
+    // Deleting a record removes its reminder log.
+    await db.exec('delete from service_records');
+    assert.equal((await db.query('select count(*)::int as n from service_reminders')).rows[0].n, 0);
+  } finally { await db.close(); }
+});

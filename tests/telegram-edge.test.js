@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { createEdgeHandler, deriveWebhookSecret } from '../supabase/functions/_shared/telegram-edge.js';
+import { createEdgeHandler, deriveWebhookSecret, digestText, reminderText } from '../supabase/functions/_shared/telegram-edge.js';
 
 const token = '123456:' + 'T'.repeat(30); // Deliberately fake, never sent over the network.
 const setupSecret = 'setup-fixture-' + 'Z'.repeat(40);
@@ -302,7 +302,7 @@ test('admins must give a valid unique phone when adding a customer; it is stored
   const duplicate = await db.handler(request({ action: 'admin-create-customer', initData, customer: { firstName: 'Vali', phone: '+998 (90) 123-45-67' } }));
   assert.equal(duplicate.status, 409); assert.equal((await duplicate.json()).error, 'customer_exists');
   const created = await (await db.handler(request({ action: 'admin-create-customer', initData, customer: { firstName: ' Vali ', lastName: 'Aliyev', phone: '93 111 22 33' } }))).json();
-  assert.deepEqual({ ...created.customer, id: undefined }, { id: undefined, firstName: 'Vali', lastName: 'Aliyev', phone: '+998931112233' });
+  assert.deepEqual({ ...created.customer, id: undefined }, { id: undefined, firstName: 'Vali', lastName: 'Aliyev', phone: '+998931112233', remindersEnabled: true });
   const list = await (await db.handler(request({ action: 'admin-dashboard', initData }))).json();
   assert.ok(list.customers.every(customer => typeof customer.linked === 'boolean' && !('telegram_user_id' in customer)));
   // Customers cannot use admin actions.
@@ -516,10 +516,210 @@ test('admins correct or delete a customer; phones stay unique and Telegram ids s
   assert.equal(writes.length, 0);
   const data = await (await update({ firstName: 'aziz', lastName: 'karimov', phone: '90 123 45 67' })).json();
   assert.deepEqual(writes[0], { method: 'PATCH', table: 'customers', search: `?id=eq.${ownId}`, body: { first_name: 'Aziz', last_name: 'Karimov', phone: '+998901234567' } });
-  assert.deepEqual(data.customer, { id: ownId, firstName: 'Aziz', lastName: 'Karimov', phone: '+998901234567', linked: true });
+  assert.deepEqual(data.customer, { id: ownId, firstName: 'Aziz', lastName: 'Karimov', phone: '+998901234567', remindersEnabled: true, linked: true });
   assert.equal(JSON.stringify(data).includes('777'), false);
   assert.equal((await handler(request({ action: 'admin-delete-customer', initData, customerId: otherId }))).status, 200);
   assert.deepEqual([writes[1].method, writes[1].search], ['DELETE', `?id=eq.${otherId}`]);
   assert.equal((await editFixture({ admin: true }).handler(request({ action: 'admin-delete-customer', initData, customerId: ownId }))).status, 404);
   assert.equal((await handler(request({ action: 'admin-delete-customer', initData, customerId: 'x' }))).status, 400);
+});
+
+// In-memory stand-in for the reminder tables and Telegram's sendMessage.
+function reminderFixture({ records = [], staff = [], secret = 'c'.repeat(64), blocked = [] } = {}) {
+  const state = { reminders: [], digests: [], sent: [], patches: [] };
+  const handler = createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
+    const url = new URL(target); const path = url.pathname; const body = options.body ? JSON.parse(options.body) : null;
+    if (url.hostname === 'api.telegram.org') {
+      if (blocked.includes(body.chat_id)) return new Response(JSON.stringify({ ok: false }), { status: 403 });
+      state.sent.push(body); return json({ ok: true, result: { message_id: 1 } });
+    }
+    if (path.endsWith('/avto_internal_secrets')) return json(secret ? [{ value: secret }] : []);
+    if (path.endsWith('/service_records')) return json(records);
+    if (path.endsWith('/service_staff')) return json(staff.filter(row => row.digest_enabled !== false).map(row => ({ telegram_user_id: row.telegram_user_id })));
+    const claim = (table, keyOf) => {
+      if (options.method === 'PATCH') { state.patches.push(`${path.split('/').at(-1)}${decodeURIComponent(url.search)}`); return new Response(null, { status: 204 }); }
+      const fresh = body.filter(row => !table.some(old => keyOf(old) === keyOf(row)));
+      table.push(...fresh); return json(fresh);
+    };
+    if (path.endsWith('/service_reminders')) return claim(state.reminders, row => `${row.record_id}:${row.stage}:${row.due_on}`);
+    if (path.endsWith('/staff_digests')) return claim(state.digests, row => `${row.telegram_user_id}:${row.sent_on}`);
+    throw new Error(`unexpected ${options.method} ${path}`);
+  } });
+  const run = (headers = { 'x-avto-cron-secret': secret }) => handler(request({ action: 'send-reminders' }, headers));
+  return { run, state };
+}
+const tashkentDay = offset => new Date(Date.now() + 5 * 3600 * 1000 + offset * 86400000).toISOString().slice(0, 10);
+const owner = (id, extra = {}) => ({ id: `cust-${id}`, first_name: 'Ali', last_name: 'Valiyev', phone: '+998901234567', telegram_user_id: id, reminders_enabled: true, ...extra });
+const rec = (id, type, due, customer, vehicleId = 'v1', performed = tashkentDay(-180)) => ({ id, vehicle_id: vehicleId, service_type: type, performed_on: performed, next_due_on: due, created_at: '2026-01-01', vehicles: { make: 'Chevrolet', model: 'Malibu 2', plate: '30A123BC', customers: customer } });
+
+test('reminder job needs the database secret; anyone else is refused before any message', async () => {
+  const records = [rec('r1', 'engine_oil', tashkentDay(3), owner(501))];
+  const { run, state } = reminderFixture({ records });
+  assert.equal((await run({ 'x-avto-cron-secret': 'wrong' })).status, 401);
+  assert.equal((await run({})).status, 401); // no header: treated as a webhook without its secret
+  assert.equal((await reminderFixture({ records, secret: null }).run({ 'x-avto-cron-secret': '' })).status, 401);
+  assert.equal(state.sent.length, 0);
+});
+
+test('customers get one message a week before and one the day before; never twice, never when switched off', async () => {
+  const ali = owner(501);
+  const records = [
+    rec('r1', 'engine_oil', tashkentDay(3), ali),
+    rec('r2', 'tires', tashkentDay(1), ali),
+    rec('old', 'tires', tashkentDay(2), ali, 'v1', tashkentDay(-400)), // older record of the same service: history only
+    rec('r3', 'tint', tashkentDay(30), ali), // too far away
+    rec('r4', 'antifreeze', tashkentDay(-2), ali), // already overdue: customers are not nagged
+    rec('r5', 'engine_oil', tashkentDay(2), owner(502, { reminders_enabled: false }), 'v2'),
+    rec('r6', 'engine_oil', tashkentDay(2), owner(null), 'v3'), // never opened the bot
+  ];
+  const { run, state } = reminderFixture({ records });
+  const result = await (await run()).json();
+  assert.deepEqual([result.customers, result.admins], [1, 0]);
+  assert.equal(state.sent.length, 1);
+  assert.equal(state.sent[0].chat_id, 501);
+  assert.match(state.sent[0].text, /<b>Balonlar<\/b>\n⏰ Ertaga — /);
+  assert.match(state.sent[0].text, /<b>Motor moyi<\/b>\n📅 3 kun qoldi — /);
+  assert.match(state.sent[0].text, /Xizmat vaqti keldi/);
+  assert.equal(state.sent[0].parse_mode, 'HTML');
+  assert.match(state.sent[0].text, /<b>Chevrolet Malibu 2<\/b>  ·  <code>30 A123BC<\/code>/);
+  assert.doesNotMatch(state.sent[0].text, /Tonirovka|Antifriz/);
+  assert.equal(state.sent[0].text.indexOf('Balonlar') < state.sent[0].text.indexOf('Motor moyi'), true);
+  assert.equal(state.sent[0].reply_markup.inline_keyboard[0][0].web_app.url, 'https://example.com/app/');
+  assert.deepEqual(state.reminders.map(row => `${row.record_id}:${row.stage}`).sort(), ['r1:week', 'r2:day']);
+  assert.equal(state.patches.filter(item => item.startsWith('service_reminders')).length, 2);
+  // A second run the same day (or a retried job) sends nothing.
+  assert.deepEqual(await (await run()).json().then(data => data.customers), 0);
+  assert.equal(state.sent.length, 1);
+});
+
+test('the last-day reminder still comes after the week one; a changed due date is reminded again', async () => {
+  const ali = owner(501);
+  const fixture = reminderFixture({ records: [rec('r1', 'engine_oil', tashkentDay(5), ali)] });
+  await fixture.run();
+  fixture.state.reminders.push({ record_id: 'r1', stage: 'day', due_on: tashkentDay(1) });
+  const moved = reminderFixture({ records: [rec('r1', 'engine_oil', tashkentDay(1), ali)] });
+  moved.state.reminders.push(...fixture.state.reminders.filter(row => row.stage === 'week'));
+  await moved.run();
+  assert.match(moved.state.sent[0].text, /Ertaga/);
+  assert.match(fixture.state.sent[0].text, /Xizmat vaqti yaqinlashdi/);
+  assert.equal(fixture.state.sent.length, 1);
+});
+
+test('a customer who blocked the bot does not stop the others and is not marked delivered', async () => {
+  const records = [rec('r1', 'engine_oil', tashkentDay(3), owner(501), 'v1'), rec('r2', 'engine_oil', tashkentDay(3), owner(502), 'v2')];
+  const { run, state } = reminderFixture({ records, blocked: [501] });
+  const result = await (await run()).json();
+  assert.equal(result.customers, 1);
+  assert.deepEqual(state.sent.map(item => item.chat_id), [502]);
+  assert.equal(state.patches.length, 1);
+  assert.match(state.patches[0], /record_id=eq\.r2/);
+});
+
+test('admins get one morning call list a day, overdue first, with phone numbers; switched-off admins get none', async () => {
+  const records = [rec('r1', 'engine_oil', tashkentDay(3), owner(501)), rec('r2', 'tint', tashkentDay(-4), owner(null, { first_name: 'Vali', last_name: '', phone: '+998911112233' }), 'v2')];
+  const staff = [{ telegram_user_id: 900 }, { telegram_user_id: 901, digest_enabled: false }];
+  const { run, state } = reminderFixture({ records, staff });
+  const result = await (await run()).json();
+  assert.equal(result.admins, 1);
+  const digest = state.sent.find(item => item.chat_id === 900);
+  assert.ok(digest);
+  assert.equal(state.sent.some(item => item.chat_id === 901), false);
+  assert.equal(digest.parse_mode, 'HTML');
+  assert.match(digest.text, /Muddati o‘tgan — <b>1<\/b> ta mijoz\n🟡 Shu hafta — <b>1<\/b> ta mijoz/);
+  assert.match(digest.text, /MUDDATI O‘TGAN<\/b>\n\n1\. <b>Vali<\/b>\n📞 \+998 91 111 22 33\n🪟 Tonirovka · Malibu 2 — <b>4 kun o‘tdi<\/b>/);
+  assert.match(digest.text, /SHU HAFTA<\/b>\n\n2\. <b>Ali Valiyev<\/b>\n📞 \+998 90 123 45 67/);
+  await run();
+  assert.equal(state.sent.filter(item => item.chat_id === 900).length, 1);
+  // Nothing due: no summary at all.
+  const quiet = reminderFixture({ records: [rec('r9', 'tint', tashkentDay(60), owner(501))], staff });
+  await quiet.run();
+  assert.equal(quiet.state.sent.length, 0);
+});
+
+// Mini App actions for settings and admin management.
+function staffFixture({ admin = true, actorId = 456, customers = [], staff = [] } = {}) {
+  const state = { customers: customers.map(row => ({ ...row })), staff: staff.map(row => ({ ...row })), writes: [] };
+  const handler = createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
+    const url = new URL(target); const path = url.pathname; const params = url.searchParams; const body = options.body ? JSON.parse(options.body) : null;
+    if (path.endsWith('/telegram_profiles')) return new Response('', { status: 201 });
+    if (options.method !== 'GET') state.writes.push({ method: options.method, table: path.split('/').at(-1), search: decodeURIComponent(url.search), body });
+    if (path.endsWith('/service_staff')) {
+      if (params.get('telegram_user_id') === `eq.${actorId}` && options.method === 'GET') return json(admin ? [{ role: 'admin', digest_enabled: true }] : []);
+      if (options.method === 'GET') return json(state.staff.map(row => ({ ...row, telegram_profiles: { first_name: 'Tg', last_name: String(row.telegram_user_id) } })));
+      if (options.method === 'POST') { body.forEach(row => { if (!state.staff.some(old => old.telegram_user_id === row.telegram_user_id)) state.staff.push(row); }); return new Response('', { status: 201 }); }
+      if (options.method === 'DELETE') { const id = Number(params.get('telegram_user_id').slice(3)); state.staff = state.staff.filter(row => row.telegram_user_id !== id); return new Response(null, { status: 204 }); }
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith('/customers')) {
+      const tg = params.get('telegram_user_id'); const id = params.get('id');
+      let rows = state.customers;
+      if (tg?.startsWith('eq.')) rows = rows.filter(row => `eq.${row.telegram_user_id}` === tg);
+      if (tg?.startsWith('in.')) { const list = tg.slice(4, -1).split(',').map(Number); rows = rows.filter(row => list.includes(row.telegram_user_id)); }
+      if (id) rows = rows.filter(row => `eq.${row.id}` === id);
+      if (options.method === 'PATCH') { rows.forEach(row => Object.assign(row, body)); return json(rows); }
+      return json(rows);
+    }
+    throw new Error(`unexpected ${options.method} ${path}`);
+  } });
+  return { handler, state };
+}
+
+test('customers switch their own reminders; admins their own summary; values must be true or false', async () => {
+  const initData = await signedInitData();
+  const me = { id: ownId, first_name: 'Ali', last_name: '', phone: '+998901234567', telegram_user_id: 456, reminders_enabled: true };
+  const { handler, state } = staffFixture({ admin: false, customers: [me, { ...me, id: otherId, telegram_user_id: 777 }] });
+  assert.equal((await handler(request({ action: 'customer-set-reminders', initData, enabled: 'no' }))).status, 400);
+  const data = await (await handler(request({ action: 'customer-set-reminders', initData, enabled: false }))).json();
+  assert.equal(data.customer.remindersEnabled, false);
+  assert.deepEqual(state.writes.at(-1), { method: 'PATCH', table: 'customers', search: `?id=eq.${ownId}`, body: { reminders_enabled: false } });
+  assert.equal(state.customers[1].reminders_enabled, true);
+  const session = await (await handler(request({ action: 'miniapp-session', initData }))).json();
+  assert.equal(session.customer.remindersEnabled, false);
+  assert.equal('digestEnabled' in session, false);
+  assert.equal((await handler(request({ action: 'admin-set-digest', initData, enabled: false }))).status, 403);
+  const admin = staffFixture();
+  assert.equal((await (await admin.handler(request({ action: 'miniapp-session', initData }))).json()).digestEnabled, true);
+  await admin.handler(request({ action: 'admin-set-digest', initData, enabled: false }));
+  assert.deepEqual(admin.state.writes.at(-1), { method: 'PATCH', table: 'service_staff', search: '?telegram_user_id=eq.456', body: { digest_enabled: false } });
+});
+
+test('admins add and remove admins by customer card; only linked customers; nobody removes themselves', async () => {
+  const initData = await signedInitData();
+  const customers = [
+    { id: ownId, first_name: 'Bosh', last_name: 'Admin', telegram_user_id: 456 },
+    { id: otherId, first_name: 'Shohruh', last_name: 'I', telegram_user_id: 777 },
+    { id: carId, first_name: 'Vali', last_name: '', telegram_user_id: null },
+  ];
+  assert.equal((await staffFixture({ admin: false, customers }).handler(request({ action: 'admin-grant-staff', initData, customerId: otherId }))).status, 403);
+  assert.equal((await staffFixture({ admin: false, customers }).handler(request({ action: 'admin-staff', initData }))).status, 403);
+  const { handler, state } = staffFixture({ customers, staff: [{ telegram_user_id: 456, created_at: '1' }, { telegram_user_id: 999, created_at: '2' }] });
+  const list = await (await handler(request({ action: 'admin-staff', initData }))).json();
+  assert.deepEqual(list.staff, [{ customerId: ownId, firstName: 'Bosh', lastName: 'Admin', self: true }, { customerId: null, firstName: 'Tg', lastName: '999', self: false }]);
+  assert.equal(JSON.stringify(list).includes('456'), false);
+  const unlinked = await handler(request({ action: 'admin-grant-staff', initData, customerId: carId }));
+  assert.equal(unlinked.status, 409);
+  assert.equal((await unlinked.json()).error, 'customer_not_linked');
+  assert.equal((await handler(request({ action: 'admin-grant-staff', initData, customerId: 'x' }))).status, 400);
+  assert.equal((await handler(request({ action: 'admin-grant-staff', initData, customerId: otherId }))).status, 200);
+  assert.deepEqual(state.writes.at(-1).body, [{ telegram_user_id: 777, role: 'admin' }]);
+  assert.equal(state.staff.some(row => row.telegram_user_id === 777), true);
+  const self = await handler(request({ action: 'admin-revoke-staff', initData, customerId: ownId }));
+  assert.equal(self.status, 409);
+  assert.equal((await self.json()).error, 'cannot_remove_self');
+  assert.equal((await handler(request({ action: 'admin-revoke-staff', initData, customerId: otherId }))).status, 200);
+  assert.deepEqual([state.writes.at(-1).method, state.writes.at(-1).search], ['DELETE', '?telegram_user_id=eq.777']);
+  assert.equal(state.staff.some(row => row.telegram_user_id === 777), false);
+});
+
+test('bot messages escape names and car details typed by people (Telegram HTML)', () => {
+  const customer = { id: 'c', first_name: 'Ali <b>&', last_name: 'V', phone: '+998901234567' };
+  const item = { days: 3, record: { vehicle_id: 'v', service_type: 'tint', next_due_on: '2026-12-02', vehicles: { make: 'A&B', model: '<i>X', plate: '30A123BC', customers: customer } } };
+  const text = reminderText(customer, [item]);
+  assert.match(text, /Ali &lt;b&gt;&amp;/);
+  assert.match(text, /A&amp;B &lt;i&gt;X/);
+  assert.match(text, /2-dekabr, chorshanba/);
+  const digest = digestText('2026-11-29', [item]);
+  assert.match(digest, /29-noyabr, yakshanba/);
+  assert.match(digest, /<b>Ali &lt;b&gt;&amp; V<\/b>/);
+  assert.doesNotMatch(digest.replace(/<\/?(b|code)>/g, ''), /<(?!\/)/);
 });

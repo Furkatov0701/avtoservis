@@ -34,7 +34,27 @@ async function api(page, state) {
       case 'miniapp-session': {
         state.onSession?.(state);
         const customer = state.customer || null;
-        return ok({ role: state.role, account: customer ? 'ready' : 'unlinked', profile: state.profile, customer });
+        return ok({ role: state.role, account: customer ? 'ready' : 'unlinked', profile: state.profile, customer, ...(state.role === 'admin' ? { digestEnabled: state.digestEnabled !== false } : {}) });
+      }
+      case 'customer-set-reminders': {
+        if (!state.customer) return fail(403, 'customer_required');
+        state.customer.remindersEnabled = body.enabled;
+        return ok({ customer: state.customer });
+      }
+      case 'admin-set-digest': state.digestEnabled = body.enabled; return ok({ digestEnabled: body.enabled });
+      case 'admin-staff': return state.role === 'admin' ? ok({ staff: state.staff || [] }) : fail(403, 'admin_required');
+      case 'admin-grant-staff': {
+        const customer = state.customers.find(item => item.id === body.customerId);
+        if (!customer) return fail(404, 'customer_not_found');
+        if (!customer.linked) return fail(409, 'customer_not_linked');
+        state.staff.push({ customerId: customer.id, firstName: customer.first_name, lastName: customer.last_name, self: false });
+        return ok({ customerId: customer.id });
+      }
+      case 'admin-revoke-staff': {
+        const entry = state.staff.find(item => item.customerId === body.customerId);
+        if (entry?.self) return fail(409, 'cannot_remove_self');
+        state.staff = state.staff.filter(item => item.customerId !== body.customerId);
+        return ok({ customerId: body.customerId });
       }
       case 'admin-dashboard': return state.role === 'admin' ? ok({ customers: state.customers }) : fail(403, 'admin_required');
       case 'admin-overview': {
@@ -554,6 +574,83 @@ test('menu: admin taps one of the cars and gets that car\'s sections', async ({ 
   await page.getByRole('button', { name: /COBALT/ }).click();
   await expect(page.locator('.tg-context')).toContainText('COBALT');
   await expect(page.locator('.tg-svc')).toHaveCount(4);
+});
+
+test('settings: customers switch bot reminders off and on; admins switch the daily summary', async ({ page }) => {
+  const state = { role: 'user', profile: { firstName: 'Ali' }, customer: { id: ids(11), firstName: 'Ali', lastName: 'Valiyev', phone: '+998901234567', remindersEnabled: true }, customers: [], vehicles: [malibu()] };
+  const calls = await api(page, state);
+  await sdk(page); await page.goto('/app/#/sozlamalar');
+  const toggle = page.getByRole('switch', { name: 'Eslatmalar' });
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByText('Xizmat sanasi yaqinlashganda bot xabar yuboradi')).toBeVisible();
+  await page.screenshot({ path: `${SHOTS}/eslatma-sozlama-user.png` });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  expect(calls.filter(call => call.action === 'customer-set-reminders').map(call => call.enabled)).toEqual([false]);
+  expect(state.customer.remindersEnabled).toBe(false);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+
+  const admin = await page.context().newPage();
+  const adminState = { role: 'admin', profile: { firstName: 'Bosh', lastName: 'Admin' }, customer: null, customers: [], vehicles: [], digestEnabled: true };
+  const adminCalls = await api(admin, adminState);
+  await sdk(admin); await admin.goto('/app/#/sozlamalar');
+  const digest = admin.getByRole('switch', { name: 'Kunlik hisobot' });
+  await expect(digest).toHaveAttribute('aria-checked', 'true');
+  await admin.screenshot({ path: `${SHOTS}/eslatma-sozlama-admin.png` });
+  await digest.click();
+  await expect(digest).toHaveAttribute('aria-checked', 'false');
+  expect(adminCalls.find(call => call.action === 'admin-set-digest').enabled).toBe(false);
+});
+
+test('admins: Profil → Admin qo‘shish shows customers with "Admin qilish"; grant and revoke ask first', async ({ page }) => {
+  const customers = [
+    { id: ids(11), first_name: 'Shohruh', last_name: 'Ikhtiyorovich', phone: '+998901112233', linked: true },
+    { id: ids(12), first_name: 'Ali', last_name: 'Valiyev', phone: '+998902223344', linked: true },
+    { id: ids(13), first_name: 'Vali', last_name: 'Aliyev', phone: '+998903334455', linked: false },
+    { id: ids(14), first_name: 'Bosh', last_name: 'Admin', phone: '+998904445566', linked: true },
+  ];
+  const state = { role: 'admin', profile: { firstName: 'Bosh', lastName: 'Admin' }, customer: null, customers, vehicles: [],
+    staff: [{ customerId: ids(14), firstName: 'Bosh', lastName: 'Admin', self: true }, { customerId: ids(11), firstName: 'Shohruh', lastName: 'Ikhtiyorovich', self: false }] };
+  const calls = await api(page, state);
+  await sdk(page); await page.goto('/app/#/profil');
+  await expect(page.getByRole('link', { name: 'Admin qo‘shish' })).toBeVisible();
+  await page.screenshot({ path: `${SHOTS}/admin-profil.png` });
+  await page.getByRole('link', { name: 'Admin qo‘shish' }).click();
+  await expect(page.getByRole('heading', { name: 'Adminlar' })).toBeVisible();
+  const rows = page.locator('.tg-staff tbody tr');
+  // Admins first: yourself ("Siz", no button), then the other admin with "Olib tashlash".
+  await expect(rows.nth(0)).toContainText('Bosh Admin');
+  await expect(rows.nth(0)).toContainText('Siz');
+  await expect(rows.nth(1)).toContainText('ADMIN');
+  await expect(page.getByRole('button', { name: 'Ali Valiyev: admin qilish' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Vali Aliyev: botga ulanmagan' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /ko‘rish$/ })).toHaveCount(0);
+  await page.screenshot({ path: `${SHOTS}/admin-adminlar.png` });
+
+  await page.getByRole('button', { name: 'Ali Valiyev: admin qilish' }).click();
+  await expect(page.getByRole('alert')).toContainText('Ali Valiyev admin qilinsinmi?');
+  await page.screenshot({ path: `${SHOTS}/admin-adminlar-tasdiq.png` });
+  expect(calls.some(call => call.action === 'admin-grant-staff')).toBe(false);
+  await page.getByRole('button', { name: 'Ha, admin qilish' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Ali Valiyev endi administrator.' })).toBeVisible();
+  expect(calls.find(call => call.action === 'admin-grant-staff').customerId).toBe(ids(12));
+  await expect(page.getByRole('button', { name: 'Ali Valiyev: adminlikdan olish' })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Shohruh Ikhtiyorovich: adminlikdan olish' }).click();
+  await expect(page.getByRole('alert')).toContainText('adminlikdan olinsinmi?');
+  await page.screenshot({ path: `${SHOTS}/admin-adminlar-olish.png` });
+  await page.getByRole('button', { name: 'Ha, olib tashlash' }).click();
+  await expect(page.getByRole('button', { name: 'Shohruh Ikhtiyorovich: admin qilish' })).toBeVisible();
+  expect(state.staff.map(item => item.customerId)).toEqual([ids(14), ids(12)]);
+  // Customers never see the admin entry.
+  const user = await page.context().newPage();
+  await api(user, { role: 'user', profile: { firstName: 'A' }, customer: { id: ids(12), firstName: 'A', lastName: '', phone: '+998901234567' }, customers: [], vehicles: [] });
+  await sdk(user); await user.goto('/app/#/profil');
+  await expect(user.getByRole('link', { name: 'TAHRIRLASH' })).toBeVisible();
+  await expect(user.getByRole('link', { name: 'Admin qo‘shish' })).toHaveCount(0);
+  await user.goto('about:blank'); await user.goto('/app/#/profil/adminlar');
+  await expect(user.getByRole('heading', { name: 'Sahifa topilmadi' })).toBeVisible();
 });
 
 test('customer pages cannot open admin screens, even by URL', async ({ page }) => {

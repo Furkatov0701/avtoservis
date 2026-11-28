@@ -1,5 +1,24 @@
 # Avto ilovasi — qarorlar va bosqichlar
 
+## Telegram eslatmalari va adminlarni ilovadan boshqarish — 2026-11-28
+
+- Har kuni 9:00 da (Toshkent) Supabase cron `telegram-bot` funksiyasini
+  chaqiradi. Mijozga xizmat sanasidan 7 kun va 1 kun oldin bittadan xabar
+  boradi; bir mijozning barcha yaqin xizmatlari bitta xabarda. Muddati o‘tgan
+  xizmat uchun mijozga xabar yuborilmaydi.
+- Har bir eslatma `service_reminders` jurnalida (yozuv, bosqich, sana) bir marta
+  belgilanadi: qayta ishga tushirish ikkinchi xabar yubormaydi. Sana
+  o‘zgartirilsa, yangi sana uchun yana eslatiladi.
+- Adminlarga har kuni bitta «Qo‘ng‘iroq qilish kerak» ro‘yxati (telefonlari
+  bilan, muddati o‘tganlar birinchi, 30 kundan eski o‘tganlar kirmaydi). Ro‘yxat
+  bo‘sh bo‘lsa xabar yo‘q.
+- Sozlamalarda mijoz «Eslatmalar»ni, admin «Kunlik hisobot»ni o‘chira oladi.
+- Cron siri bazada tasodifiy yaratiladi (`avto_internal_secrets`), uni hech kim
+  qo‘lda ko‘chirmaydi.
+- Profil → «ADMIN QO‘SHISH»: mijozlar ro‘yxatida «Ko‘rish» o‘rnida «Admin qilish».
+  Faqat botga ulangan mijoz admin bo‘la oladi; admin o‘zini olib tashlay olmaydi;
+  har o‘zgarishdan oldin tasdiq so‘raladi. Telegram ID’lar serverdan chiqmaydi.
+
 ## Menyu: Market va ism — 2026-11-16
 
 - Mashina bosilganda uning bo‘limlari (Balonlar, Motor moyi, Tonirovka,

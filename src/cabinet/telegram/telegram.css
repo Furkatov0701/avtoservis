@@ -334,3 +334,22 @@ html:has(.tg-app) { background: var(--sand-bg); }
 .tg-soon { display: grid; justify-items: center; gap: 10px; width: 100%; padding: 34px 20px; border: 1px solid var(--sand-line); border-radius: 22px; background: var(--sand-card); box-shadow: var(--tg-shadow); text-align: center; }
 .tg-soon h1 { margin: 6px 0 0; color: var(--t900); font-size: 22px; font-weight: 800; letter-spacing: .3px; }
 .tg-soon p { margin: 0; padding: 8px 18px; border-radius: 999px; background: var(--sand-acc); color: var(--t900); font-size: 18px; font-weight: 800; letter-spacing: .4px; }
+
+/* Settings switch (bot reminders / daily summary). */
+.tg-switch { position: relative; flex-shrink: 0; width: 46px; height: 28px; margin-left: auto; padding: 0; border: 0; border-radius: 14px; background: var(--sand-300); transition: background .15s; }
+.tg-switch i { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / .2); transition: transform .15s; }
+.tg-switch.on { background: var(--t800); }
+.tg-switch.on i { transform: translateX(18px); }
+.tg-switch:disabled { opacity: .7; }
+
+/* Admins page. */
+.tg-staff-note { margin: -4px 0 2px; }
+.tg-chip.danger { background: var(--late-bg); color: var(--late-tx); }
+.tg-chip.muted { display: inline-block; background: var(--sand-100); color: var(--tg-muted); }
+.tg-staff tr.admin td { background: var(--t100); }
+.tg-staff tr.admin .tg-mini-ava { background: var(--sand-card); }
+.tg-admin-tag { display: inline-block; padding: 1px 7px; border-radius: 6px; background: var(--t800); color: #fff; font-size: 10px; font-weight: 800; letter-spacing: .5px; }
+.tg-ask-row td { padding: 8px; background: var(--sand-card); }
+.tg-confirm.calm { background: var(--t100); color: var(--t900); }
+.tg-confirm .tg-primary { flex: 1; min-height: 44px; margin-top: 0; font-size: 14px; }
+.tg-profile .tg-staff-link { padding: 10px; box-shadow: none; }

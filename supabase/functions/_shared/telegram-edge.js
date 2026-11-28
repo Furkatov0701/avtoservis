@@ -71,7 +71,7 @@ async function readJson(request, limit) {
 }
 
 async function telegramApi(config, method, payload, fetcher) {
-  const supported = ['getMe', 'getWebhookInfo', 'setMyCommands', 'setChatMenuButton', 'setWebhook'];
+  const supported = ['getMe', 'getWebhookInfo', 'setMyCommands', 'setChatMenuButton', 'setWebhook', 'sendMessage'];
   if (!supported.includes(method)) throw { status: 500, code: 'unsupported_method' };
   let response;
   try {
@@ -164,7 +164,7 @@ export const MIN_PRODUCTION_YEAR = 1980;
 const odometerServices = new Set(['tires', 'engine_oil']);
 
 function customerView(row) {
-  return { id: row.id, firstName: row.first_name, lastName: row.last_name, phone: row.phone };
+  return { id: row.id, firstName: row.first_name, lastName: row.last_name, phone: row.phone, remindersEnabled: row.reminders_enabled !== false };
 }
 
 async function miniAppActor(config, body, fetcher) {
@@ -179,23 +179,24 @@ async function miniAppActor(config, body, fetcher) {
   await databaseRequest(config, '/rest/v1/telegram_profiles?on_conflict=telegram_user_id', {
     method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify([profile]),
   }, fetcher);
-  const customers = await databaseRequest(config, `/rest/v1/customers?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=id,first_name,last_name,phone&limit=1`, {
+  const customers = await databaseRequest(config, `/rest/v1/customers?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=id,first_name,last_name,phone,reminders_enabled&limit=1`, {
     method: 'GET', headers: { accept: 'application/json' },
   }, fetcher);
-  const staff = await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=role&limit=1`, {
+  const staff = await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=role,digest_enabled&limit=1`, {
     method: 'GET', headers: { accept: 'application/json' },
   }, fetcher);
   const customer = firstRow(customers);
   const role = firstRow(staff)?.role === 'admin' ? 'admin' : 'user';
-  return { telegram, customer, role };
+  return { telegram, customer, role, digestEnabled: role === 'admin' ? firstRow(staff).digest_enabled !== false : null };
 }
 
 async function miniAppSession(config, body, fetcher) {
-  const { telegram, customer, role } = await miniAppActor(config, body, fetcher);
+  const { telegram, customer, role, digestEnabled } = await miniAppActor(config, body, fetcher);
   return {
     ok: true,
     account: customer ? 'ready' : 'unlinked',
     role,
+    ...(role === 'admin' ? { digestEnabled } : {}),
     profile: { firstName: telegram.firstName, lastName: telegram.lastName, username: telegram.username },
     customer: customer ? customerView(customer) : null,
   };
@@ -303,6 +304,16 @@ function daysBetween(from, to) {
   return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000);
 }
 
+// Records arrive newest first: the first one of each vehicle and service is its current state.
+function latestRecords(records) {
+  const latest = new Map();
+  for (const record of Array.isArray(records) ? records : []) {
+    const key = `${record.vehicle_id}:${record.service_type}`;
+    if (!latest.has(key)) latest.set(key, record);
+  }
+  return [...latest.values()];
+}
+
 // Admin home: customer count and the services that are overdue or due within 7 days.
 // Only the most recent record of each vehicle and service counts; older ones are history.
 async function adminOverview(config, body, fetcher) {
@@ -310,12 +321,7 @@ async function adminOverview(config, body, fetcher) {
   const customers = await databaseRequest(config, '/rest/v1/customers?select=id&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
   const records = await databaseRequest(config, '/rest/v1/service_records?select=id,vehicle_id,service_type,performed_on,next_due_on,created_at,vehicles(id,model,make,plate,customers(id,first_name,last_name,phone))&order=performed_on.desc,created_at.desc&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
   const today = serviceToday();
-  const latest = new Map();
-  for (const record of Array.isArray(records) ? records : []) {
-    const key = `${record.vehicle_id}:${record.service_type}`;
-    if (!latest.has(key)) latest.set(key, record);
-  }
-  const due = [...latest.values()]
+  const due = latestRecords(records)
     .filter(record => validDate(record.next_due_on))
     .map(record => ({ record, days: daysBetween(today, record.next_due_on) }))
     .filter(item => item.days <= 7)
@@ -506,6 +512,215 @@ async function customerVehicles(config, body, fetcher) {
   return { ok: true, account: 'ready', vehicles: Array.isArray(vehicles) ? vehicles : [] };
 }
 
+// Customers switch the bot's service reminders on or off for themselves.
+async function customerSetReminders(config, body, fetcher) {
+  const actor = await miniAppActor(config, body, fetcher);
+  if (!actor.customer) throw { status: 403, code: 'customer_required' };
+  if (typeof body?.enabled !== 'boolean') throw { status: 400, code: 'invalid_settings' };
+  const customer = firstRow(await databaseRequest(config, `/rest/v1/customers?id=eq.${encodeURIComponent(actor.customer.id)}`, {
+    method: 'PATCH', headers: writeJson, body: JSON.stringify({ reminders_enabled: body.enabled }),
+  }, fetcher));
+  if (!customer) throw { status: 502, code: 'database_invalid_response' };
+  return { ok: true, customer: customerView(customer) };
+}
+
+// Administrators switch their own daily summary on or off.
+async function adminSetDigest(config, body, fetcher) {
+  const actor = await requireAdmin(config, body, fetcher);
+  if (typeof body?.enabled !== 'boolean') throw { status: 400, code: 'invalid_settings' };
+  await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${encodeURIComponent(String(actor.telegram.telegramUserId))}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ digest_enabled: body.enabled }),
+  }, fetcher);
+  return { ok: true, digestEnabled: body.enabled };
+}
+
+// Current administrators. Telegram ids stay on the server: an admin is named by
+// the customer card linked to the same Telegram account, when there is one.
+async function adminStaff(config, body, fetcher) {
+  const actor = await requireAdmin(config, body, fetcher);
+  const staff = await databaseRequest(config, '/rest/v1/service_staff?select=telegram_user_id,created_at,telegram_profiles(first_name,last_name)&order=created_at.asc&limit=100', { method: 'GET', headers: readHeaders }, fetcher);
+  const rows = Array.isArray(staff) ? staff : [];
+  const ids = rows.map(row => row.telegram_user_id).filter(Number.isSafeInteger);
+  const cards = ids.length ? await databaseRequest(config, `/rest/v1/customers?telegram_user_id=in.(${ids.join(',')})&select=id,first_name,last_name,telegram_user_id`, { method: 'GET', headers: readHeaders }, fetcher) : [];
+  const byTelegram = new Map((Array.isArray(cards) ? cards : []).map(card => [card.telegram_user_id, card]));
+  return { ok: true, staff: rows.map(row => {
+    const card = byTelegram.get(row.telegram_user_id);
+    const person = card || row.telegram_profiles || {};
+    return { customerId: card?.id || null, firstName: person.first_name || '', lastName: person.last_name || '', self: row.telegram_user_id === actor.telegram.telegramUserId };
+  }) };
+}
+
+async function linkedCustomerForStaff(config, customerId, fetcher) {
+  const filter = customerIdFilter(customerId);
+  const customer = firstRow(await databaseRequest(config, `/rest/v1/customers?${filter}&select=id,telegram_user_id&limit=1`, { method: 'GET', headers: readHeaders }, fetcher));
+  if (!customer) throw { status: 404, code: 'customer_not_found' };
+  // Only a customer who opened the bot has a Telegram account that can become an administrator.
+  if (!Number.isSafeInteger(customer.telegram_user_id)) throw { status: 409, code: 'customer_not_linked' };
+  return customer;
+}
+
+async function adminGrantStaff(config, body, fetcher) {
+  await requireAdmin(config, body, fetcher);
+  const customer = await linkedCustomerForStaff(config, body?.customerId, fetcher);
+  await databaseRequest(config, '/rest/v1/service_staff?on_conflict=telegram_user_id', {
+    method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=minimal' },
+    body: JSON.stringify([{ telegram_user_id: customer.telegram_user_id, role: 'admin' }]),
+  }, fetcher);
+  return { ok: true, customerId: customer.id };
+}
+
+// An administrator cannot remove themselves, so the service always keeps at least one.
+async function adminRevokeStaff(config, body, fetcher) {
+  const actor = await requireAdmin(config, body, fetcher);
+  const customer = await linkedCustomerForStaff(config, body?.customerId, fetcher);
+  if (customer.telegram_user_id === actor.telegram.telegramUserId) throw { status: 409, code: 'cannot_remove_self' };
+  await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${customer.telegram_user_id}`, { method: 'DELETE', headers: { prefer: 'return=minimal' } }, fetcher);
+  return { ok: true, customerId: customer.id };
+}
+
+const UZ_MONTHS = ['yanvar', 'fevral', 'mart', 'aprel', 'may', 'iyun', 'iyul', 'avgust', 'sentabr', 'oktabr', 'noyabr', 'dekabr'];
+const UZ_WEEKDAYS = ['yakshanba', 'dushanba', 'seshanba', 'chorshanba', 'payshanba', 'juma', 'shanba'];
+const serviceNames = { tires: 'Balonlar', engine_oil: 'Motor moyi', tint: 'Tonirovka', antifreeze: 'Antifriz' };
+const serviceIcons = { tires: '🛞', engine_oil: '🛢', tint: '🪟', antifreeze: '❄️' };
+const dayLabel = iso => `${Number(iso.slice(8, 10))}-${UZ_MONTHS[Number(iso.slice(5, 7)) - 1]}`;
+const weekdayLabel = iso => UZ_WEEKDAYS[new Date(`${iso}T00:00:00Z`).getUTCDay()];
+const daysLabel = days => (days < 0 ? `${-days} kun o‘tdi` : days === 0 ? 'bugun' : days === 1 ? 'ertaga' : `${days} kun qoldi`);
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+const plateLabel = plate => (typeof plate === 'string' && plate.length > 2 ? `${plate.slice(0, 2)} ${plate.slice(2)}` : plate || '');
+const phoneLabel = phone => (/^\+998\d{9}$/.test(phone || '') ? `${phone.slice(0, 4)} ${phone.slice(4, 6)} ${phone.slice(6, 9)} ${phone.slice(9, 11)} ${phone.slice(11)}` : phone || '');
+const carLabel = vehicle => [vehicle?.make, vehicle?.model].filter(Boolean).join(' ');
+// Messages use Telegram HTML; every value typed by people is escaped.
+const html = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const serviceLabel = type => `${serviceIcons[type] || '🔧'} <b>${html(serviceNames[type] || type)}</b>`;
+const REMINDER_DAYS = 7;
+const DIGEST_PEOPLE = 12;
+const DIGEST_OVERDUE_DAYS = 30;
+
+// The customer's message: each car, then each due service with its day and date.
+export function reminderText(customer, items) {
+  const cars = new Map();
+  for (const item of items) {
+    const key = item.record.vehicle_id;
+    if (!cars.has(key)) cars.set(key, { vehicle: item.record.vehicles || {}, items: [] });
+    cars.get(key).items.push(item);
+  }
+  const blocks = [...cars.values()].map(({ vehicle, items: due }) => {
+    const plate = plateLabel(vehicle.plate);
+    const head = `🚗 <b>${html(carLabel(vehicle) || 'Mashina')}</b>${plate ? `  ·  <code>${html(plate)}</code>` : ''}`;
+    const lines = due.map(item => `${serviceLabel(item.record.service_type)}\n${item.days <= 1 ? '⏰' : '📅'} ${capital(daysLabel(item.days))} — ${dayLabel(item.record.next_due_on)}, ${weekdayLabel(item.record.next_due_on)}`);
+    return `${head}\n\n${lines.join('\n\n')}`;
+  });
+  const urgent = items.some(item => item.days <= 1);
+  return [
+    `<b>🔔 ${urgent ? 'Xizmat vaqti keldi' : 'Xizmat vaqti yaqinlashdi'}</b>`,
+    `Assalomu alaykum, <b>${html(customer.first_name || 'hurmatli mijoz')}</b>!\nMashinangizga tez orada servis kerak bo‘ladi.`,
+    blocks.join('\n\n━━━━━━━━━━━━\n\n'),
+    'Servisga vaqtida keling — mashinangiz soz bo‘ladi.\nBarcha sanalar kabinetda 👇',
+  ].join('\n\n');
+}
+
+// The administrators' morning list: one entry per customer, overdue first, with the phone to call.
+export function digestText(today, items) {
+  const people = new Map();
+  for (const item of items) {
+    const customer = item.record.vehicles?.customers || {};
+    const key = customer.id || customer.phone || item.record.vehicle_id;
+    if (!people.has(key)) people.set(key, { customer, items: [] });
+    people.get(key).items.push(item);
+  }
+  const all = [...people.values()].map(person => ({ ...person, worst: Math.min(...person.items.map(item => item.days)) })).sort((a, b) => a.worst - b.worst);
+  const late = all.filter(person => person.worst < 0);
+  const soon = all.filter(person => person.worst >= 0);
+  let number = 0;
+  const entry = ({ customer, items: due }) => {
+    number++;
+    const name = [customer.first_name, customer.last_name].filter(Boolean).join(' ') || 'Mijoz';
+    const phone = phoneLabel(customer.phone);
+    const lines = due.sort((a, b) => a.days - b.days).map(item => `${serviceIcons[item.record.service_type] || '🔧'} ${html(serviceNames[item.record.service_type] || item.record.service_type)} · ${html(item.record.vehicles?.model || '')} — <b>${daysLabel(item.days)}</b>`);
+    return `${number}. <b>${html(name)}</b>\n${phone ? `📞 ${html(phone)}\n` : ''}${lines.join('\n')}`;
+  };
+  const shownLate = late.slice(0, DIGEST_PEOPLE);
+  const shownSoon = soon.slice(0, Math.max(0, DIGEST_PEOPLE - shownLate.length));
+  const sections = [];
+  if (shownLate.length) sections.push(`<b>🔴 MUDDATI O‘TGAN</b>\n\n${shownLate.map(entry).join('\n\n')}`);
+  if (shownSoon.length) sections.push(`<b>🟡 SHU HAFTA</b>\n\n${shownSoon.map(entry).join('\n\n')}`);
+  const hidden = all.length - shownLate.length - shownSoon.length;
+  const head = `<b>📋 Bugungi qo‘ng‘iroqlar</b>\n${dayLabel(today)}, ${weekdayLabel(today)}\n\n🔴 Muddati o‘tgan — <b>${late.length}</b> ta mijoz\n🟡 Shu hafta — <b>${soon.length}</b> ta mijoz`;
+  const tail = hidden > 0 ? `\n\nYana <b>${hidden}</b> ta mijoz — kabinetda 👇` : '';
+  return `${[head, ...sections].join('\n\n━━━━━━━━━━━━\n\n')}${tail}`;
+}
+
+async function sendTelegram(config, chatId, text, fetcher) {
+  try {
+    await telegramApi(config, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(config.miniAppUrl ? { reply_markup: { inline_keyboard: [[{ text: 'Kabinetni ochish', web_app: { url: config.miniAppUrl } }]] } } : {}) }, fetcher);
+    return true;
+  } catch { return false; } // A customer who blocked the bot must not stop the others.
+}
+
+// Runs once a day from the database job. Every reminder is claimed in the log
+// before it is sent, so repeated or parallel runs never send it twice.
+async function sendReminders(config, fetcher, now = Date.now()) {
+  const today = serviceToday(now);
+  const records = await databaseRequest(config, '/rest/v1/service_records?select=id,vehicle_id,service_type,performed_on,next_due_on,created_at,vehicles(make,model,plate,customers(id,first_name,last_name,phone,telegram_user_id,reminders_enabled))&order=performed_on.desc,created_at.desc&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
+  const due = latestRecords(records).filter(record => validDate(record.next_due_on)).map(record => ({ record, days: daysBetween(today, record.next_due_on) }));
+
+  // Customers: once a week before (2–7 days left) and once on the last day (tomorrow or today).
+  const candidates = due.filter(item => item.days >= 0 && item.days <= REMINDER_DAYS)
+    .filter(item => { const customer = item.record.vehicles?.customers; return Number.isSafeInteger(customer?.telegram_user_id) && customer.reminders_enabled !== false; })
+    .map(item => ({ ...item, stage: item.days <= 1 ? 'day' : 'week' }));
+  let customersSent = 0;
+  if (candidates.length) {
+    const claimed = await databaseRequest(config, '/rest/v1/service_reminders?on_conflict=record_id,stage,due_on', {
+      method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=representation' },
+      body: JSON.stringify(candidates.map(item => ({ record_id: item.record.id, stage: item.stage, due_on: item.record.next_due_on }))),
+    }, fetcher);
+    const mine = new Set((Array.isArray(claimed) ? claimed : []).map(row => `${row.record_id}:${row.stage}:${row.due_on}`));
+    const byCustomer = new Map();
+    for (const item of candidates.filter(entry => mine.has(`${entry.record.id}:${entry.stage}:${entry.record.next_due_on}`))) {
+      const customer = item.record.vehicles.customers;
+      if (!byCustomer.has(customer.id)) byCustomer.set(customer.id, { customer, items: [] });
+      byCustomer.get(customer.id).items.push(item);
+    }
+    for (const { customer, items } of byCustomer.values()) {
+      items.sort((a, b) => a.days - b.days);
+      if (!(await sendTelegram(config, customer.telegram_user_id, reminderText(customer, items), fetcher))) continue;
+      customersSent++;
+      for (const item of items) {
+        await databaseRequest(config, `/rest/v1/service_reminders?record_id=eq.${encodeURIComponent(item.record.id)}&stage=eq.${item.stage}&due_on=eq.${item.record.next_due_on}`, {
+          method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ delivered: true }),
+        }, fetcher).catch(() => {});
+      }
+    }
+  }
+
+  // Administrators: one summary a day, only when somebody needs a call.
+  const calls = due.filter(item => item.days <= REMINDER_DAYS && item.days >= -DIGEST_OVERDUE_DAYS).sort((a, b) => a.days - b.days);
+  let adminsSent = 0;
+  if (calls.length) {
+    const staff = await databaseRequest(config, '/rest/v1/service_staff?digest_enabled=eq.true&select=telegram_user_id&limit=100', { method: 'GET', headers: readHeaders }, fetcher);
+    const ids = (Array.isArray(staff) ? staff : []).map(row => row.telegram_user_id).filter(Number.isSafeInteger);
+    const claimed = ids.length ? await databaseRequest(config, '/rest/v1/staff_digests?on_conflict=telegram_user_id,sent_on', {
+      method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=representation' },
+      body: JSON.stringify(ids.map(id => ({ telegram_user_id: id, sent_on: today }))),
+    }, fetcher) : [];
+    const text = digestText(today, calls);
+    for (const row of Array.isArray(claimed) ? claimed : []) {
+      if (!(await sendTelegram(config, row.telegram_user_id, text, fetcher))) continue;
+      adminsSent++;
+      await databaseRequest(config, `/rest/v1/staff_digests?telegram_user_id=eq.${row.telegram_user_id}&sent_on=eq.${today}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ delivered: true }),
+      }, fetcher).catch(() => {});
+    }
+  }
+  return { ok: true, today, customers: customersSent, admins: adminsSent };
+}
+
+// The daily job proves itself with a random secret stored only in the database.
+async function cronAuthorized(config, received, fetcher) {
+  const row = firstRow(await databaseRequest(config, '/rest/v1/avto_internal_secrets?name=eq.reminder_cron&select=value&limit=1', { method: 'GET', headers: readHeaders }, fetcher));
+  return typeof row?.value === 'string' && row.value.length >= 48 && matchesSecret(received, row.value);
+}
+
 function contactReply(config, chatId, text, openApp = false) {
   const reply = { method: 'sendMessage', chat_id: chatId, text };
   if (openApp && config.miniAppUrl) reply.reply_markup = { inline_keyboard: [[{ text: 'Kabinetni ochish', web_app: { url: config.miniAppUrl } }]] };
@@ -580,6 +795,11 @@ async function miniAppAction(config, body, fetcher) {
   if (body.action === 'customer-update-profile') return customerUpdateProfile(config, body, fetcher);
   if (body.action === 'customer-update-vehicle') return customerUpdateVehicle(config, body, fetcher);
   if (body.action === 'customer-delete-vehicle') return customerDeleteVehicle(config, body, fetcher);
+  if (body.action === 'customer-set-reminders') return customerSetReminders(config, body, fetcher);
+  if (body.action === 'admin-set-digest') return adminSetDigest(config, body, fetcher);
+  if (body.action === 'admin-staff') return adminStaff(config, body, fetcher);
+  if (body.action === 'admin-grant-staff') return adminGrantStaff(config, body, fetcher);
+  if (body.action === 'admin-revoke-staff') return adminRevokeStaff(config, body, fetcher);
   throw { status: 400, code: 'invalid_action' };
 }
 
@@ -609,15 +829,22 @@ export function createEdgeHandler({ env, fetcher = fetch }) {
         if (!validSetupSecret(config.setupSecret) || !(await matchesSecret(setupHeader, config.setupSecret))) return send(401, { error: 'unauthorized' });
         return send(200, await setup(config, await readJson(request, 4096), fetcher));
       }
+      const cronHeader = request.headers.get('x-avto-cron-secret');
+      if (cronHeader !== null) {
+        if (!(await cronAuthorized(config, cronHeader, fetcher))) return send(401, { error: 'unauthorized' });
+        const job = await readJson(request, 4096);
+        if (job?.action !== 'send-reminders') return send(400, { error: 'invalid_action' });
+        return send(200, await sendReminders(config, fetcher));
+      }
       const body = await readJson(request, 65536);
-      if (['miniapp-session', 'admin-dashboard', 'admin-overview', 'admin-create-customer', 'admin-vehicles', 'admin-create-vehicle', 'admin-service-records', 'admin-create-service-record', 'admin-update-service-record', 'admin-delete-service-record', 'customer-vehicles', 'customer-update-profile', 'admin-update-customer', 'admin-delete-customer', 'admin-update-vehicle', 'admin-delete-vehicle', 'customer-update-vehicle', 'customer-delete-vehicle'].includes(body?.action)) return send(200, await miniAppAction(config, body, fetcher));
+      if (['miniapp-session', 'admin-dashboard', 'admin-overview', 'admin-create-customer', 'admin-vehicles', 'admin-create-vehicle', 'admin-service-records', 'admin-create-service-record', 'admin-update-service-record', 'admin-delete-service-record', 'customer-vehicles', 'customer-update-profile', 'admin-update-customer', 'admin-delete-customer', 'admin-update-vehicle', 'admin-delete-vehicle', 'customer-update-vehicle', 'customer-delete-vehicle', 'customer-set-reminders', 'admin-set-digest', 'admin-staff', 'admin-grant-staff', 'admin-revoke-staff'].includes(body?.action)) return send(200, await miniAppAction(config, body, fetcher));
       const webhookSecret = await deriveWebhookSecret(config.token, config.webhookUrl);
       if (!(await matchesSecret(request.headers.get('x-telegram-bot-api-secret-token'), webhookSecret))) return send(401, { error: 'unauthorized' });
       if (!Number.isSafeInteger(body?.update_id) || body.update_id < 0) return send(400, { error: 'invalid_update' });
       if (body.message?.contact && typeof body.message.contact === 'object') return send(200, await linkContact(config, body, fetcher));
       return send(200, replyForUpdate(body, config) || { ok: true });
     } catch (error) {
-    const known = ['json_required', 'body_too_large', 'invalid_json', 'invalid_action', 'invalid_customer', 'customer_exists', 'customer_not_found', 'vehicle_has_records', 'customer_required', 'invalid_profile', 'invalid_vehicle', 'invalid_service_record', 'record_not_found', 'vehicle_not_found', 'admin_required', 'telegram_connection_failed', 'telegram_invalid_response', 'telegram_request_failed', 'bot_username_mismatch', 'invalid_init_data', 'telegram_identity_invalid', 'telegram_identity_expired', 'invalid_telegram_user', 'server_database_required', 'database_connection_failed', 'database_request_failed', 'database_invalid_response'];
+    const known = ['json_required', 'body_too_large', 'invalid_json', 'invalid_action', 'invalid_customer', 'customer_exists', 'customer_not_found', 'vehicle_has_records', 'customer_not_linked', 'cannot_remove_self', 'invalid_settings', 'customer_required', 'invalid_profile', 'invalid_vehicle', 'invalid_service_record', 'record_not_found', 'vehicle_not_found', 'admin_required', 'telegram_connection_failed', 'telegram_invalid_response', 'telegram_request_failed', 'bot_username_mismatch', 'invalid_init_data', 'telegram_identity_invalid', 'telegram_identity_expired', 'invalid_telegram_user', 'server_database_required', 'database_connection_failed', 'database_request_failed', 'database_invalid_response'];
       if (!known.includes(error?.code)) return send(500, { error: 'internal_error' });
       return send(error.status, { error: error.code, ...(error.stage ? { stage: error.stage } : {}) });
     }
