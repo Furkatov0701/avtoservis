@@ -42,7 +42,7 @@ async function api(page, state) {
         return ok({ customer: state.customer });
       }
       case 'admin-set-digest': state.digestEnabled = body.enabled; return ok({ digestEnabled: body.enabled });
-      case 'admin-staff': return state.role === 'admin' ? ok({ staff: state.staff || [] }) : fail(403, 'admin_required');
+      case 'admin-staff': return state.role === 'admin' ? ok({ staff: state.staff || [], canRevoke: state.owner !== false }) : fail(403, 'admin_required');
       case 'admin-grant-staff': {
         const customer = state.customers.find(item => item.id === body.customerId);
         if (!customer) return fail(404, 'customer_not_found');
@@ -53,6 +53,7 @@ async function api(page, state) {
       case 'admin-revoke-staff': {
         const entry = state.staff.find(item => item.customerId === body.customerId);
         if (entry?.self) return fail(409, 'cannot_remove_self');
+        if (state.owner === false) return fail(403, 'owner_required');
         state.staff = state.staff.filter(item => item.customerId !== body.customerId);
         return ok({ customerId: body.customerId });
       }
@@ -611,7 +612,7 @@ test('admins: Profil → Admin qo‘shish shows customers with "Admin qilish"; g
     { id: ids(14), first_name: 'Bosh', last_name: 'Admin', phone: '+998904445566', linked: true },
   ];
   const state = { role: 'admin', profile: { firstName: 'Bosh', lastName: 'Admin' }, customer: null, customers, vehicles: [],
-    staff: [{ customerId: ids(14), firstName: 'Bosh', lastName: 'Admin', self: true }, { customerId: ids(11), firstName: 'Shohruh', lastName: 'Ikhtiyorovich', self: false }] };
+    staff: [{ customerId: ids(14), firstName: 'Bosh', lastName: 'Admin', owner: true, self: true }, { customerId: ids(11), firstName: 'Shohruh', lastName: 'Ikhtiyorovich', owner: false, self: false }] };
   const calls = await api(page, state);
   await sdk(page); await page.goto('/app/#/profil');
   await expect(page.getByRole('link', { name: 'Admin qo‘shish' })).toBeVisible();
@@ -651,6 +652,40 @@ test('admins: Profil → Admin qo‘shish shows customers with "Admin qilish"; g
   await expect(user.getByRole('link', { name: 'Admin qo‘shish' })).toHaveCount(0);
   await user.goto('about:blank'); await user.goto('/app/#/profil/adminlar');
   await expect(user.getByRole('heading', { name: 'Sahifa topilmadi' })).toBeVisible();
+});
+
+test('admins: a regular admin adds but sees no "Olib tashlash"; the owner is marked EGA', async ({ page }) => {
+  const customers = [
+    { id: ids(11), first_name: 'Ega', last_name: 'Aka', phone: '+998901112233', linked: true },
+    { id: ids(12), first_name: 'Ali', last_name: 'Valiyev', phone: '+998902223344', linked: true },
+    { id: ids(14), first_name: 'Men', last_name: 'Admin', phone: '+998904445566', linked: true },
+  ];
+  const state = { role: 'admin', owner: false, profile: { firstName: 'Men' }, customer: null, customers, vehicles: [],
+    staff: [{ customerId: ids(11), firstName: 'Ega', lastName: 'Aka', owner: true, self: false }, { customerId: ids(14), firstName: 'Men', lastName: 'Admin', owner: false, self: true }] };
+  await api(page, state);
+  await sdk(page); await page.goto('/app/#/profil/adminlar');
+  const rows = page.locator('.tg-staff tbody tr');
+  await expect(rows.nth(0)).toContainText('Siz');
+  await expect(rows.nth(1)).toContainText('EGA');
+  await expect(rows.nth(1)).toContainText('Ega');
+  await expect(page.getByRole('button', { name: /adminlikdan olish$/ })).toHaveCount(0);
+  await expect(page.getByText('Adminni faqat servis egasi olib tashlay oladi.')).toBeVisible();
+  await page.getByRole('button', { name: 'Ali Valiyev: admin qilish' }).click();
+  await page.getByRole('button', { name: 'Ha, admin qilish' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Ali Valiyev endi administrator.' })).toBeVisible();
+  // Still no remove buttons for a regular admin, also on the new admin.
+  await expect(page.getByRole('button', { name: /adminlikdan olish$/ })).toHaveCount(0);
+});
+
+test('an admin removed while the app is open is switched to the customer view on the next action', async ({ page }) => {
+  const state = { role: 'admin', profile: { firstName: 'Sobiq' }, customer: { id: ids(12), firstName: 'Sobiq', lastName: '', phone: '+998901234567' }, customers: [], vehicles: [malibu()] };
+  await api(page, state);
+  await sdk(page); await page.goto('/app/');
+  await expect(page.locator('.tg-nav a', { hasText: 'Mijozlar' })).toBeVisible();
+  state.role = 'user'; // removed from the admins by the owner
+  await page.getByRole('link', { name: 'Mijozlar' }).click();
+  await expect(page.locator('.tg-nav a', { hasText: 'Profil' })).toBeVisible();
+  await expect(page.locator('.tg-nav a', { hasText: 'Mijozlar' })).toHaveCount(0);
 });
 
 test('customer pages cannot open admin screens, even by URL', async ({ page }) => {

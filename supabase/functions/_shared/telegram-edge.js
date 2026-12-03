@@ -79,11 +79,12 @@ async function telegramApi(config, method, payload, fetcher) {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), signal: AbortSignal.timeout(8000), redirect: 'error',
     });
-  } catch { throw { status: 502, code: 'telegram_connection_failed', stage: method }; }
+  } catch { throw { status: 502, code: 'telegram_connection_failed', stage: method, retryable: true }; }
   let result;
-  try { result = await response.json(); } catch { throw { status: 502, code: 'telegram_invalid_response', stage: method }; }
+  try { result = await response.json(); } catch { throw { status: 502, code: 'telegram_invalid_response', stage: method, retryable: true }; }
   // Never return Telegram's raw error text or a URL containing the bot token.
-  if (!response.ok || result?.ok !== true) throw { status: 502, code: 'telegram_request_failed', stage: method };
+  // 429 (too many requests) and 5xx are temporary; 400/403 (blocked bot, no chat) are final.
+  if (!response.ok || result?.ok !== true) throw { status: 502, code: 'telegram_request_failed', stage: method, retryable: response.status === 429 || response.status >= 500 };
   return result.result;
 }
 
@@ -103,7 +104,7 @@ async function setup(config, body, fetcher) {
   return { ok: true, bot: `@${bot.username}`, webhookConfigured: true, miniAppConfigured: Boolean(config.miniAppUrl) };
 }
 
-async function databaseRequest(config, path, options, fetcher) {
+async function databaseFetch(config, path, options, fetcher) {
   if (!config.serviceRoleKey) throw { status: 503, code: 'server_database_required' };
   let response;
   try {
@@ -114,6 +115,33 @@ async function databaseRequest(config, path, options, fetcher) {
     });
   } catch { throw { status: 502, code: 'database_connection_failed' }; }
   if (!response.ok) throw { status: 502, code: 'database_request_failed' };
+  return response;
+}
+
+// Supabase returns at most 1000 rows per request, so long lists are read page by page.
+// The path must already contain an order with a unique last column, so pages never overlap.
+const PAGE_ROWS = 1000;
+async function databaseAll(config, path, fetcher, maxRows = 50000) {
+  const rows = [];
+  for (let offset = 0; offset < maxRows; offset += PAGE_ROWS) {
+    const page = await databaseRequest(config, `${path}&limit=${PAGE_ROWS}&offset=${offset}`, { method: 'GET', headers: readHeaders }, fetcher);
+    if (!Array.isArray(page)) break;
+    rows.push(...page);
+    if (page.length < PAGE_ROWS) break;
+  }
+  return rows;
+}
+
+// Counts rows without downloading them ("Content-Range: 0-0/123").
+async function databaseCount(config, path, fetcher) {
+  const response = await databaseFetch(config, path, { method: 'HEAD', headers: { prefer: 'count=exact' } }, fetcher);
+  const total = Number((response.headers.get('content-range') || '').split('/')[1]);
+  if (!Number.isSafeInteger(total) || total < 0) throw { status: 502, code: 'database_invalid_response' };
+  return total;
+}
+
+async function databaseRequest(config, path, options, fetcher) {
+  const response = await databaseFetch(config, path, options, fetcher);
   let body;
   try { body = await response.text(); } catch { throw { status: 502, code: 'database_invalid_response' }; }
   if (!body) return null;
@@ -140,6 +168,10 @@ const serviceTypes = new Set(['tires', 'engine_oil', 'antifreeze', 'tint']);
 const tirePositionKeys = ['front_left', 'front_right', 'rear_left', 'rear_right'];
 const readHeaders = { accept: 'application/json' };
 const writeJson = { 'content-type': 'application/json', prefer: 'return=representation' };
+const minimalJson = { 'content-type': 'application/json', prefer: 'return=minimal' };
+const upsertJson = { 'content-type': 'application/json', prefer: 'resolution=merge-duplicates,return=minimal' };
+// Inserts only rows that do not exist yet and returns exactly those: a safe "claim".
+const claimJson = { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=representation' };
 
 // Uzbek mobile numbers only. Returns the 12 digits used for matching
 // (customers.phone_normalized) and the canonical value stored in customers.phone.
@@ -176,18 +208,17 @@ async function miniAppActor(config, body, fetcher) {
     username: telegram.username,
     language_code: telegram.languageCode,
   };
-  await databaseRequest(config, '/rest/v1/telegram_profiles?on_conflict=telegram_user_id', {
-    method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify([profile]),
-  }, fetcher);
-  const customers = await databaseRequest(config, `/rest/v1/customers?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=id,first_name,last_name,phone,reminders_enabled&limit=1`, {
-    method: 'GET', headers: { accept: 'application/json' },
-  }, fetcher);
-  const staff = await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${encodeURIComponent(String(telegram.telegramUserId))}&select=role,digest_enabled&limit=1`, {
-    method: 'GET', headers: { accept: 'application/json' },
-  }, fetcher);
+  const id = encodeURIComponent(String(telegram.telegramUserId));
+  // The three requests are independent: run them together instead of one after another.
+  const [, customers, staff] = await Promise.all([
+    databaseRequest(config, '/rest/v1/telegram_profiles?on_conflict=telegram_user_id', { method: 'POST', headers: upsertJson, body: JSON.stringify([profile]) }, fetcher),
+    databaseRequest(config, `/rest/v1/customers?telegram_user_id=eq.${id}&select=id,first_name,last_name,phone,reminders_enabled&limit=1`, { method: 'GET', headers: readHeaders }, fetcher),
+    databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${id}&select=role,digest_enabled,is_owner&limit=1`, { method: 'GET', headers: readHeaders }, fetcher),
+  ]);
   const customer = firstRow(customers);
-  const role = firstRow(staff)?.role === 'admin' ? 'admin' : 'user';
-  return { telegram, customer, role, digestEnabled: role === 'admin' ? firstRow(staff).digest_enabled !== false : null };
+  const staffRow = firstRow(staff);
+  const role = staffRow?.role === 'admin' ? 'admin' : 'user';
+  return { telegram, customer, role, isOwner: role === 'admin' && staffRow.is_owner === true, digestEnabled: role === 'admin' ? staffRow.digest_enabled !== false : null };
 }
 
 async function miniAppSession(config, body, fetcher) {
@@ -225,9 +256,7 @@ async function requireAdmin(config, body, fetcher) {
 
 async function adminDashboard(config, body, fetcher) {
   await requireAdmin(config, body, fetcher);
-  const customers = await databaseRequest(config, '/rest/v1/customers?select=id,first_name,last_name,phone,telegram_user_id,created_at&order=created_at.desc&limit=500', {
-    method: 'GET', headers: readHeaders,
-  }, fetcher);
+  const customers = await databaseAll(config, '/rest/v1/customers?select=id,first_name,last_name,phone,telegram_user_id,created_at&order=created_at.desc,id.desc', fetcher);
   // Telegram user ids stay on the server; the admin only needs to know whether the customer is linked.
   const list = (Array.isArray(customers) ? customers : []).map(({ telegram_user_id: telegramUserId, ...customer }) => ({ ...customer, linked: telegramUserId !== null && telegramUserId !== undefined }));
   return { ok: true, customers: list };
@@ -289,10 +318,8 @@ async function adminVehicles(config, body, fetcher) {
   // Without a customer the admin sees every vehicle with its owner's name.
   if (customerId !== undefined && customerId !== null && !validUuid(customerId)) throw { status: 400, code: 'invalid_vehicle' };
   const filter = customerId ? `customer_id=eq.${encodeURIComponent(customerId)}&` : '';
-  const vehicles = await databaseRequest(config, `/rest/v1/vehicles?${filter}select=id,customer_id,make,model,plate,production_year,created_at,customers(first_name,last_name),service_records(id,service_type,performed_on,next_due_on,odometer_km,created_at)&order=created_at.desc&limit=500`, {
-    method: 'GET', headers: readHeaders,
-  }, fetcher);
-  return { ok: true, vehicles: Array.isArray(vehicles) ? vehicles : [] };
+  const vehicles = await databaseAll(config, `/rest/v1/vehicles?${filter}select=id,customer_id,make,model,plate,production_year,created_at,customers(first_name,last_name),service_records(id,service_type,performed_on,next_due_on,odometer_km,created_at)&order=created_at.desc,id.desc`, fetcher);
+  return { ok: true, vehicles };
 }
 
 // Today in Uzbekistan (UTC+5, no daylight saving), as YYYY-MM-DD.
@@ -304,27 +331,38 @@ function daysBetween(from, to) {
   return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000);
 }
 
-// Records arrive newest first: the first one of each vehicle and service is its current state.
-function latestRecords(records) {
-  const latest = new Map();
-  for (const record of Array.isArray(records) ? records : []) {
-    const key = `${record.vehicle_id}:${record.service_type}`;
-    if (!latest.has(key)) latest.set(key, record);
-  }
-  return [...latest.values()];
+function shiftDay(iso, days) {
+  return new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86400000).toISOString().slice(0, 10);
+}
+
+// The database view keeps only the newest record of each vehicle and service, already
+// joined with its car and customer. Only records due up to `to` (and from `from`) are read.
+const LATEST_COLUMNS = 'id,vehicle_id,service_type,performed_on,next_due_on,vehicle_make,vehicle_model,vehicle_plate,customer_id,customer_first_name,customer_last_name,customer_phone,customer_telegram_user_id,customer_reminders_enabled';
+async function latestDue(config, fetcher, today, from, to) {
+  const lower = from === null ? '' : `next_due_on=gte.${shiftDay(today, from)}&`;
+  const rows = await databaseAll(config, `/rest/v1/latest_service_records?${lower}next_due_on=lte.${shiftDay(today, to)}&select=${LATEST_COLUMNS}&order=next_due_on.asc,id.asc`, fetcher);
+  return rows.filter(row => validDate(row.next_due_on)).map(row => ({
+    days: daysBetween(today, row.next_due_on),
+    record: {
+      id: row.id, vehicle_id: row.vehicle_id, service_type: row.service_type, performed_on: row.performed_on, next_due_on: row.next_due_on,
+      vehicles: { id: row.vehicle_id, make: row.vehicle_make, model: row.vehicle_model, plate: row.vehicle_plate, customers: {
+        id: row.customer_id, first_name: row.customer_first_name, last_name: row.customer_last_name, phone: row.customer_phone,
+        telegram_user_id: row.customer_telegram_user_id, reminders_enabled: row.customer_reminders_enabled,
+      } },
+    },
+  }));
 }
 
 // Admin home: customer count and the services that are overdue or due within 7 days.
 // Only the most recent record of each vehicle and service counts; older ones are history.
 async function adminOverview(config, body, fetcher) {
   await requireAdmin(config, body, fetcher);
-  const customers = await databaseRequest(config, '/rest/v1/customers?select=id&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
-  const records = await databaseRequest(config, '/rest/v1/service_records?select=id,vehicle_id,service_type,performed_on,next_due_on,created_at,vehicles(id,model,make,plate,customers(id,first_name,last_name,phone))&order=performed_on.desc,created_at.desc&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
   const today = serviceToday();
-  const due = latestRecords(records)
-    .filter(record => validDate(record.next_due_on))
-    .map(record => ({ record, days: daysBetween(today, record.next_due_on) }))
-    .filter(item => item.days <= 7)
+  const [customers, latest] = await Promise.all([
+    databaseCount(config, '/rest/v1/customers?select=id', fetcher),
+    latestDue(config, fetcher, today, null, 7),
+  ]);
+  const due = latest
     .sort((a, b) => a.days - b.days)
     .map(({ record, days }) => ({
       id: record.id, serviceType: record.service_type, nextDueOn: record.next_due_on, days,
@@ -333,7 +371,7 @@ async function adminOverview(config, body, fetcher) {
     }));
   return {
     ok: true, today,
-    stats: { customers: Array.isArray(customers) ? customers.length : 0, thisWeek: due.filter(item => item.days >= 0).length, overdue: due.filter(item => item.days < 0).length },
+    stats: { customers, thisWeek: due.filter(item => item.days >= 0).length, overdue: due.filter(item => item.days < 0).length },
     due: due.slice(0, 50),
   };
 }
@@ -420,7 +458,7 @@ async function customerDeleteVehicle(config, body, fetcher) {
 async function vehicleForAdmin(config, vehicleId, fetcher) {
   if (!validUuid(vehicleId)) throw { status: 400, code: 'invalid_service_record' };
   const vehicles = await databaseRequest(config, `/rest/v1/vehicles?id=eq.${encodeURIComponent(vehicleId)}&select=id,customer_id,make,model,plate&limit=1`, {
-    method: 'GET', headers: { accept: 'application/json' },
+    method: 'GET', headers: readHeaders,
   }, fetcher);
   const vehicle = firstRow(vehicles);
   if (!vehicle) throw { status: 404, code: 'vehicle_not_found' };
@@ -431,7 +469,7 @@ async function adminServiceRecords(config, body, fetcher) {
   await requireAdmin(config, body, fetcher);
   const vehicle = await vehicleForAdmin(config, body?.vehicleId, fetcher);
   const records = await databaseRequest(config, `/rest/v1/service_records?vehicle_id=eq.${encodeURIComponent(vehicle.id)}&select=id,service_type,performed_on,next_due_on,odometer_km,notes,tire_positions,created_at&order=performed_on.desc,created_at.desc`, {
-    method: 'GET', headers: { accept: 'application/json' },
+    method: 'GET', headers: readHeaders,
   }, fetcher);
   return { ok: true, vehicle, records: Array.isArray(records) ? records : [] };
 }
@@ -507,7 +545,7 @@ async function customerVehicles(config, body, fetcher) {
   const actor = await miniAppActor(config, body, fetcher);
   if (!actor.customer) return { ok: true, account: 'unlinked', vehicles: [] };
   const vehicles = await databaseRequest(config, `/rest/v1/vehicles?customer_id=eq.${encodeURIComponent(actor.customer.id)}&select=id,make,model,plate,production_year,service_records(id,service_type,performed_on,next_due_on,odometer_km,notes,tire_positions)&order=created_at.desc`, {
-    method: 'GET', headers: { accept: 'application/json' },
+    method: 'GET', headers: readHeaders,
   }, fetcher);
   return { ok: true, account: 'ready', vehicles: Array.isArray(vehicles) ? vehicles : [] };
 }
@@ -529,7 +567,7 @@ async function adminSetDigest(config, body, fetcher) {
   const actor = await requireAdmin(config, body, fetcher);
   if (typeof body?.enabled !== 'boolean') throw { status: 400, code: 'invalid_settings' };
   await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${encodeURIComponent(String(actor.telegram.telegramUserId))}`, {
-    method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ digest_enabled: body.enabled }),
+    method: 'PATCH', headers: minimalJson, body: JSON.stringify({ digest_enabled: body.enabled }),
   }, fetcher);
   return { ok: true, digestEnabled: body.enabled };
 }
@@ -538,15 +576,14 @@ async function adminSetDigest(config, body, fetcher) {
 // the customer card linked to the same Telegram account, when there is one.
 async function adminStaff(config, body, fetcher) {
   const actor = await requireAdmin(config, body, fetcher);
-  const staff = await databaseRequest(config, '/rest/v1/service_staff?select=telegram_user_id,created_at,telegram_profiles(first_name,last_name)&order=created_at.asc&limit=100', { method: 'GET', headers: readHeaders }, fetcher);
-  const rows = Array.isArray(staff) ? staff : [];
+  const rows = await databaseAll(config, '/rest/v1/service_staff?select=telegram_user_id,is_owner,created_at,telegram_profiles(first_name,last_name)&order=created_at.asc,telegram_user_id.asc', fetcher);
   const ids = rows.map(row => row.telegram_user_id).filter(Number.isSafeInteger);
   const cards = ids.length ? await databaseRequest(config, `/rest/v1/customers?telegram_user_id=in.(${ids.join(',')})&select=id,first_name,last_name,telegram_user_id`, { method: 'GET', headers: readHeaders }, fetcher) : [];
   const byTelegram = new Map((Array.isArray(cards) ? cards : []).map(card => [card.telegram_user_id, card]));
-  return { ok: true, staff: rows.map(row => {
+  return { ok: true, canRevoke: actor.isOwner, staff: rows.map(row => {
     const card = byTelegram.get(row.telegram_user_id);
     const person = card || row.telegram_profiles || {};
-    return { customerId: card?.id || null, firstName: person.first_name || '', lastName: person.last_name || '', self: row.telegram_user_id === actor.telegram.telegramUserId };
+    return { customerId: card?.id || null, firstName: person.first_name || '', lastName: person.last_name || '', owner: row.is_owner === true, self: row.telegram_user_id === actor.telegram.telegramUserId };
   }) };
 }
 
@@ -559,22 +596,26 @@ async function linkedCustomerForStaff(config, customerId, fetcher) {
   return customer;
 }
 
+// Any administrator may add one; the owner can always remove a wrong choice.
 async function adminGrantStaff(config, body, fetcher) {
   await requireAdmin(config, body, fetcher);
   const customer = await linkedCustomerForStaff(config, body?.customerId, fetcher);
   await databaseRequest(config, '/rest/v1/service_staff?on_conflict=telegram_user_id', {
-    method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=minimal' },
+    method: 'POST', headers: { ...minimalJson, prefer: 'resolution=ignore-duplicates,return=minimal' },
     body: JSON.stringify([{ telegram_user_id: customer.telegram_user_id, role: 'admin' }]),
   }, fetcher);
   return { ok: true, customerId: customer.id };
 }
 
-// An administrator cannot remove themselves, so the service always keeps at least one.
+// Only the owner removes administrators, and the owner can never be removed,
+// so an admin added by mistake cannot take the service over.
 async function adminRevokeStaff(config, body, fetcher) {
   const actor = await requireAdmin(config, body, fetcher);
   const customer = await linkedCustomerForStaff(config, body?.customerId, fetcher);
   if (customer.telegram_user_id === actor.telegram.telegramUserId) throw { status: 409, code: 'cannot_remove_self' };
-  await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${customer.telegram_user_id}`, { method: 'DELETE', headers: { prefer: 'return=minimal' } }, fetcher);
+  if (!actor.isOwner) throw { status: 403, code: 'owner_required' };
+  // The is_owner filter makes the owner untouchable even if two requests race.
+  await databaseRequest(config, `/rest/v1/service_staff?telegram_user_id=eq.${customer.telegram_user_id}&is_owner=eq.false`, { method: 'DELETE', headers: { prefer: 'return=minimal' } }, fetcher);
   return { ok: true, customerId: customer.id };
 }
 
@@ -650,28 +691,38 @@ export function digestText(today, items) {
   return `${[head, ...sections].join('\n\n━━━━━━━━━━━━\n\n')}${tail}`;
 }
 
+// 'sent', 'refused' (blocked bot, no chat: final) or 'retry' (network, Telegram busy).
+// One quick second attempt covers short hiccups.
 async function sendTelegram(config, chatId, text, fetcher) {
-  try {
-    await telegramApi(config, 'sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(config.miniAppUrl ? { reply_markup: { inline_keyboard: [[{ text: 'Kabinetni ochish', web_app: { url: config.miniAppUrl } }]] } } : {}) }, fetcher);
-    return true;
-  } catch { return false; } // A customer who blocked the bot must not stop the others.
+  const payload = { chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(config.miniAppUrl ? { reply_markup: { inline_keyboard: [[{ text: 'Kabinetni ochish', web_app: { url: config.miniAppUrl } }]] } } : {}) };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { await telegramApi(config, 'sendMessage', payload, fetcher); return 'sent'; }
+    catch (error) { if (!error?.retryable) return 'refused'; }
+  }
+  return 'retry';
+}
+
+// PostgREST filter matching exactly the given reminder rows.
+function reminderRows(items) {
+  return `or=(${items.map(item => `and(record_id.eq.${item.record.id},stage.eq.${item.stage},due_on.eq.${item.record.next_due_on})`).join(',')})`;
 }
 
 // Runs once a day from the database job. Every reminder is claimed in the log
-// before it is sent, so repeated or parallel runs never send it twice.
+// before it is sent, so repeated or parallel runs never send it twice. A claim
+// whose message failed for a temporary reason is released for the next run.
 async function sendReminders(config, fetcher, now = Date.now()) {
   const today = serviceToday(now);
-  const records = await databaseRequest(config, '/rest/v1/service_records?select=id,vehicle_id,service_type,performed_on,next_due_on,created_at,vehicles(make,model,plate,customers(id,first_name,last_name,phone,telegram_user_id,reminders_enabled))&order=performed_on.desc,created_at.desc&limit=10000', { method: 'GET', headers: readHeaders }, fetcher);
-  const due = latestRecords(records).filter(record => validDate(record.next_due_on)).map(record => ({ record, days: daysBetween(today, record.next_due_on) }));
+  const due = await latestDue(config, fetcher, today, -DIGEST_OVERDUE_DAYS, REMINDER_DAYS);
 
-  // Customers: once a week before (2–7 days left) and once on the last day (tomorrow or today).
-  const candidates = due.filter(item => item.days >= 0 && item.days <= REMINDER_DAYS)
-    .filter(item => { const customer = item.record.vehicles?.customers; return Number.isSafeInteger(customer?.telegram_user_id) && customer.reminders_enabled !== false; })
+  // Customers: once a week before (2–7 days left) and once on the last day. A record
+  // entered after the morning run with "today" as its date is still reminded next morning.
+  const candidates = due.filter(item => item.days >= -1 && item.days <= REMINDER_DAYS)
+    .filter(item => { const customer = item.record.vehicles.customers; return Number.isSafeInteger(customer.telegram_user_id) && customer.reminders_enabled !== false; })
     .map(item => ({ ...item, stage: item.days <= 1 ? 'day' : 'week' }));
   let customersSent = 0;
   if (candidates.length) {
     const claimed = await databaseRequest(config, '/rest/v1/service_reminders?on_conflict=record_id,stage,due_on', {
-      method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=representation' },
+      method: 'POST', headers: claimJson,
       body: JSON.stringify(candidates.map(item => ({ record_id: item.record.id, stage: item.stage, due_on: item.record.next_due_on }))),
     }, fetcher);
     const mine = new Set((Array.isArray(claimed) ? claimed : []).map(row => `${row.record_id}:${row.stage}:${row.due_on}`));
@@ -683,42 +734,47 @@ async function sendReminders(config, fetcher, now = Date.now()) {
     }
     for (const { customer, items } of byCustomer.values()) {
       items.sort((a, b) => a.days - b.days);
-      if (!(await sendTelegram(config, customer.telegram_user_id, reminderText(customer, items), fetcher))) continue;
-      customersSent++;
-      for (const item of items) {
-        await databaseRequest(config, `/rest/v1/service_reminders?record_id=eq.${encodeURIComponent(item.record.id)}&stage=eq.${item.stage}&due_on=eq.${item.record.next_due_on}`, {
-          method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ delivered: true }),
-        }, fetcher).catch(() => {});
-      }
+      const result = await sendTelegram(config, customer.telegram_user_id, reminderText(customer, items), fetcher);
+      const rows = `/rest/v1/service_reminders?${reminderRows(items)}`;
+      if (result === 'sent') customersSent++;
+      if (result === 'sent') await databaseRequest(config, rows, { method: 'PATCH', headers: minimalJson, body: '{"delivered":true}' }, fetcher).catch(() => {});
+      if (result === 'retry') await databaseRequest(config, rows, { method: 'DELETE', headers: { prefer: 'return=minimal' } }, fetcher).catch(() => {});
     }
   }
 
   // Administrators: one summary a day, only when somebody needs a call.
-  const calls = due.filter(item => item.days <= REMINDER_DAYS && item.days >= -DIGEST_OVERDUE_DAYS).sort((a, b) => a.days - b.days);
+  const calls = [...due].sort((a, b) => a.days - b.days);
   let adminsSent = 0;
   if (calls.length) {
     const staff = await databaseRequest(config, '/rest/v1/service_staff?digest_enabled=eq.true&select=telegram_user_id&limit=100', { method: 'GET', headers: readHeaders }, fetcher);
     const ids = (Array.isArray(staff) ? staff : []).map(row => row.telegram_user_id).filter(Number.isSafeInteger);
     const claimed = ids.length ? await databaseRequest(config, '/rest/v1/staff_digests?on_conflict=telegram_user_id,sent_on', {
-      method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=ignore-duplicates,return=representation' },
-      body: JSON.stringify(ids.map(id => ({ telegram_user_id: id, sent_on: today }))),
+      method: 'POST', headers: claimJson, body: JSON.stringify(ids.map(id => ({ telegram_user_id: id, sent_on: today }))),
     }, fetcher) : [];
     const text = digestText(today, calls);
     for (const row of Array.isArray(claimed) ? claimed : []) {
-      if (!(await sendTelegram(config, row.telegram_user_id, text, fetcher))) continue;
-      adminsSent++;
-      await databaseRequest(config, `/rest/v1/staff_digests?telegram_user_id=eq.${row.telegram_user_id}&sent_on=eq.${today}`, {
-        method: 'PATCH', headers: { 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ delivered: true }),
-      }, fetcher).catch(() => {});
+      const result = await sendTelegram(config, row.telegram_user_id, text, fetcher);
+      const target = `/rest/v1/staff_digests?telegram_user_id=eq.${row.telegram_user_id}&sent_on=eq.${today}`;
+      if (result === 'sent') adminsSent++;
+      if (result === 'sent') await databaseRequest(config, target, { method: 'PATCH', headers: minimalJson, body: '{"delivered":true}' }, fetcher).catch(() => {});
+      if (result === 'retry') await databaseRequest(config, target, { method: 'DELETE', headers: { prefer: 'return=minimal' } }, fetcher).catch(() => {});
     }
   }
   return { ok: true, today, customers: customersSent, admins: adminsSent };
 }
 
-// The daily job proves itself with a random secret stored only in the database.
-async function cronAuthorized(config, received, fetcher) {
-  const row = firstRow(await databaseRequest(config, '/rest/v1/avto_internal_secrets?name=eq.reminder_cron&select=value&limit=1', { method: 'GET', headers: readHeaders }, fetcher));
-  return typeof row?.value === 'string' && row.value.length >= 48 && matchesSecret(received, row.value);
+// The daily job proves itself with a random 64-character secret stored only in the
+// database. Malformed values are refused without touching the database, and the
+// stored value is cached for five minutes so a flood of guesses costs nothing.
+const CRON_SECRET_TTL = 5 * 60 * 1000;
+async function cronAuthorized(config, received, fetcher, cache, now = Date.now()) {
+  if (typeof received !== 'string' || !/^[0-9a-f]{64}$/.test(received)) return false;
+  if (!cache.until || cache.until < now) {
+    const row = firstRow(await databaseRequest(config, '/rest/v1/avto_internal_secrets?name=eq.reminder_cron&select=value&limit=1', { method: 'GET', headers: readHeaders }, fetcher));
+    cache.value = typeof row?.value === 'string' && row.value.length >= 48 ? row.value : '';
+    cache.until = now + CRON_SECRET_TTL;
+  }
+  return Boolean(cache.value) && matchesSecret(received, cache.value);
 }
 
 function contactReply(config, chatId, text, openApp = false) {
@@ -743,7 +799,7 @@ async function linkContact(config, update, fetcher) {
     const firstName = titleCase(cleanText(from.first_name, 80)) || 'Mijoz';
     const lastName = titleCase(cleanText(from.last_name, 80));
     await databaseRequest(config, '/rest/v1/telegram_profiles?on_conflict=telegram_user_id', {
-      method: 'POST', headers: { 'content-type': 'application/json', prefer: 'resolution=merge-duplicates,return=minimal' },
+      method: 'POST', headers: upsertJson,
       body: JSON.stringify([{ telegram_user_id: from.id, first_name: firstName, last_name: lastName, username: cleanText(from.username, 32), language_code: cleanText(from.language_code, 16) }]),
     }, fetcher);
     const own = firstRow(await databaseRequest(config, `/rest/v1/customers?telegram_user_id=eq.${from.id}&select=id,phone_normalized&limit=1`, { method: 'GET', headers: readHeaders }, fetcher));
@@ -775,35 +831,35 @@ async function linkContact(config, update, fetcher) {
   }
 }
 
-async function miniAppAction(config, body, fetcher) {
-  if (!body || typeof body.action !== 'string') throw { status: 400, code: 'invalid_action' };
-  if (body.action === 'miniapp-session') return miniAppSession(config, body, fetcher);
-  if (body.action === 'admin-dashboard') return adminDashboard(config, body, fetcher);
-  if (body.action === 'admin-overview') return adminOverview(config, body, fetcher);
-  if (body.action === 'admin-create-customer') return adminCreateCustomer(config, body, fetcher);
-  if (body.action === 'admin-update-customer') return adminUpdateCustomer(config, body, fetcher);
-  if (body.action === 'admin-delete-customer') return adminDeleteCustomer(config, body, fetcher);
-  if (body.action === 'admin-vehicles') return adminVehicles(config, body, fetcher);
-  if (body.action === 'admin-create-vehicle') return adminCreateVehicle(config, body, fetcher);
-  if (body.action === 'admin-update-vehicle') return adminUpdateVehicle(config, body, fetcher);
-  if (body.action === 'admin-delete-vehicle') return adminDeleteVehicle(config, body, fetcher);
-  if (body.action === 'admin-service-records') return adminServiceRecords(config, body, fetcher);
-  if (body.action === 'admin-create-service-record') return adminCreateServiceRecord(config, body, fetcher);
-  if (body.action === 'admin-update-service-record') return adminUpdateServiceRecord(config, body, fetcher);
-  if (body.action === 'admin-delete-service-record') return adminDeleteServiceRecord(config, body, fetcher);
-  if (body.action === 'customer-vehicles') return customerVehicles(config, body, fetcher);
-  if (body.action === 'customer-update-profile') return customerUpdateProfile(config, body, fetcher);
-  if (body.action === 'customer-update-vehicle') return customerUpdateVehicle(config, body, fetcher);
-  if (body.action === 'customer-delete-vehicle') return customerDeleteVehicle(config, body, fetcher);
-  if (body.action === 'customer-set-reminders') return customerSetReminders(config, body, fetcher);
-  if (body.action === 'admin-set-digest') return adminSetDigest(config, body, fetcher);
-  if (body.action === 'admin-staff') return adminStaff(config, body, fetcher);
-  if (body.action === 'admin-grant-staff') return adminGrantStaff(config, body, fetcher);
-  if (body.action === 'admin-revoke-staff') return adminRevokeStaff(config, body, fetcher);
-  throw { status: 400, code: 'invalid_action' };
-}
+// Every Mini App action. Each one verifies the Telegram identity itself.
+const miniAppActions = {
+  'miniapp-session': miniAppSession,
+  'admin-dashboard': adminDashboard,
+  'admin-overview': adminOverview,
+  'admin-create-customer': adminCreateCustomer,
+  'admin-update-customer': adminUpdateCustomer,
+  'admin-delete-customer': adminDeleteCustomer,
+  'admin-vehicles': adminVehicles,
+  'admin-create-vehicle': adminCreateVehicle,
+  'admin-update-vehicle': adminUpdateVehicle,
+  'admin-delete-vehicle': adminDeleteVehicle,
+  'admin-service-records': adminServiceRecords,
+  'admin-create-service-record': adminCreateServiceRecord,
+  'admin-update-service-record': adminUpdateServiceRecord,
+  'admin-delete-service-record': adminDeleteServiceRecord,
+  'admin-set-digest': adminSetDigest,
+  'admin-staff': adminStaff,
+  'admin-grant-staff': adminGrantStaff,
+  'admin-revoke-staff': adminRevokeStaff,
+  'customer-vehicles': customerVehicles,
+  'customer-update-profile': customerUpdateProfile,
+  'customer-update-vehicle': customerUpdateVehicle,
+  'customer-delete-vehicle': customerDeleteVehicle,
+  'customer-set-reminders': customerSetReminders,
+};
 
 export function createEdgeHandler({ env, fetcher = fetch }) {
+  const cronSecret = {};
   return async request => {
     const path = new URL(request.url).pathname.replace(/\/$/, '');
     const validPaths = ['', `/${FUNCTION_NAME}`, `/functions/v1/${FUNCTION_NAME}`];
@@ -831,21 +887,21 @@ export function createEdgeHandler({ env, fetcher = fetch }) {
       }
       const cronHeader = request.headers.get('x-avto-cron-secret');
       if (cronHeader !== null) {
-        if (!(await cronAuthorized(config, cronHeader, fetcher))) return send(401, { error: 'unauthorized' });
+        if (!(await cronAuthorized(config, cronHeader, fetcher, cronSecret))) return send(401, { error: 'unauthorized' });
         const job = await readJson(request, 4096);
         if (job?.action !== 'send-reminders') return send(400, { error: 'invalid_action' });
         return send(200, await sendReminders(config, fetcher));
       }
       const body = await readJson(request, 65536);
-      if (['miniapp-session', 'admin-dashboard', 'admin-overview', 'admin-create-customer', 'admin-vehicles', 'admin-create-vehicle', 'admin-service-records', 'admin-create-service-record', 'admin-update-service-record', 'admin-delete-service-record', 'customer-vehicles', 'customer-update-profile', 'admin-update-customer', 'admin-delete-customer', 'admin-update-vehicle', 'admin-delete-vehicle', 'customer-update-vehicle', 'customer-delete-vehicle', 'customer-set-reminders', 'admin-set-digest', 'admin-staff', 'admin-grant-staff', 'admin-revoke-staff'].includes(body?.action)) return send(200, await miniAppAction(config, body, fetcher));
+      if (typeof body?.action === 'string' && Object.hasOwn(miniAppActions, body.action)) return send(200, await miniAppActions[body.action](config, body, fetcher));
       const webhookSecret = await deriveWebhookSecret(config.token, config.webhookUrl);
       if (!(await matchesSecret(request.headers.get('x-telegram-bot-api-secret-token'), webhookSecret))) return send(401, { error: 'unauthorized' });
       if (!Number.isSafeInteger(body?.update_id) || body.update_id < 0) return send(400, { error: 'invalid_update' });
       if (body.message?.contact && typeof body.message.contact === 'object') return send(200, await linkContact(config, body, fetcher));
       return send(200, replyForUpdate(body, config) || { ok: true });
     } catch (error) {
-    const known = ['json_required', 'body_too_large', 'invalid_json', 'invalid_action', 'invalid_customer', 'customer_exists', 'customer_not_found', 'vehicle_has_records', 'customer_not_linked', 'cannot_remove_self', 'invalid_settings', 'customer_required', 'invalid_profile', 'invalid_vehicle', 'invalid_service_record', 'record_not_found', 'vehicle_not_found', 'admin_required', 'telegram_connection_failed', 'telegram_invalid_response', 'telegram_request_failed', 'bot_username_mismatch', 'invalid_init_data', 'telegram_identity_invalid', 'telegram_identity_expired', 'invalid_telegram_user', 'server_database_required', 'database_connection_failed', 'database_request_failed', 'database_invalid_response'];
-      if (!known.includes(error?.code)) return send(500, { error: 'internal_error' });
+      // Every expected failure is thrown as { status, code }; anything else is a bug and stays hidden.
+      if (!Number.isInteger(error?.status) || typeof error?.code !== 'string') return send(500, { error: 'internal_error' });
       return send(error.status, { error: error.code, ...(error.stage ? { stage: error.stage } : {}) });
     }
   };

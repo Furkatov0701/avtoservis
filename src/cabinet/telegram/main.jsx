@@ -80,7 +80,12 @@ function TelegramLayout() {
     return data;
   }, [initData]);
 
-  const request = useCallback((action, data) => telegramRequest(initData, action, data), [initData]);
+  // Someone removed from the admins keeps an open window: on the first refused admin
+  // request the session is reloaded, so the screens switch to the customer view.
+  const request = useCallback((action, data) => telegramRequest(initData, action, data).catch(error => {
+    if (error?.code === 'admin_required') { navigate('/', { replace: true }); setSessionAttempt(n => n + 1); }
+    throw error;
+  }), [initData, navigate]);
   const role = session.data?.role;
   const [customers, loadCustomers, setCustomers] = useLoader(useCallback(() => request('admin-dashboard').then(data => data.customers || []), [request]));
   const [overview, loadOverview] = useLoader(useCallback(() => request('admin-overview'), [request]));

@@ -97,3 +97,35 @@ test('reminder migration: switches default on, reminders are unique per stage an
     assert.equal((await db.query('select count(*)::int as n from service_reminders')).rows[0].n, 0);
   } finally { await db.close(); }
 });
+
+test('owner migration: one owner (the first admin), latest record per vehicle and service, server-only view', async () => {
+  const db = new PGlite();
+  try {
+    await db.exec('create role anon; create role authenticated; create role service_role bypassrls;');
+    for (const file of ['202611080001_telegram_customers_and_service_records.sql', '202611080002_service_staff.sql', '202611110001_customer_phone_link.sql', '202611280001_reminders_and_staff.sql', '202612030001_owner_and_latest_records.sql']) {
+      if (file.startsWith('202612')) await db.exec(`insert into telegram_profiles(telegram_user_id, first_name) values (7, 'Ega'), (8, 'Ikkinchi');
+        insert into service_staff(telegram_user_id, role, created_at) values (8, 'admin', now()), (7, 'admin', now() - interval '1 day');
+        insert into customers(first_name, phone, telegram_user_id) values ('Ali', '+998901234567', 7);
+        insert into vehicles(customer_id, model, plate) select id, 'Malibu', '30A123BC' from customers;
+        insert into service_records(vehicle_id, service_type, performed_on, next_due_on, created_at) select id, 'engine_oil', '2026-01-01', '2026-06-01', now() - interval '1 hour' from vehicles;
+        insert into service_records(vehicle_id, service_type, performed_on, next_due_on) select id, 'engine_oil', '2026-06-01', '2026-12-01' from vehicles;
+        insert into service_records(vehicle_id, service_type, performed_on, next_due_on) select id, 'tint', '2026-02-01', null from vehicles;`);
+      await db.exec((await readFile(new URL(`../supabase/migrations/${file}`, import.meta.url), 'utf8')).replace('create extension if not exists pgcrypto;', ''));
+    }
+    assert.deepEqual((await db.query('select telegram_user_id from service_staff where is_owner')).rows, [{ telegram_user_id: 7 }]);
+    await assert.rejects(db.exec('update service_staff set is_owner = true where telegram_user_id = 8'), /duplicate key/);
+    // Running it again keeps the same single owner.
+    await db.exec(await readFile(new URL('../supabase/migrations/202612030001_owner_and_latest_records.sql', import.meta.url), 'utf8'));
+    assert.equal((await db.query('select count(*)::int as n from service_staff where is_owner')).rows[0].n, 1);
+    const latest = (await db.query('select service_type, next_due_on::text as due, vehicle_model, customer_first_name, customer_telegram_user_id, customer_reminders_enabled from latest_service_records order by service_type')).rows;
+    assert.deepEqual(latest, [
+      { service_type: 'engine_oil', due: '2026-12-01', vehicle_model: 'Malibu', customer_first_name: 'Ali', customer_telegram_user_id: 7, customer_reminders_enabled: true },
+      { service_type: 'tint', due: null, vehicle_model: 'Malibu', customer_first_name: 'Ali', customer_telegram_user_id: 7, customer_reminders_enabled: true },
+    ]);
+    for (const role of ['anon', 'authenticated']) {
+      await db.exec('begin');
+      try { await db.exec(`set local role ${role}`); await assert.rejects(db.query('select * from latest_service_records'), /permission denied/); }
+      finally { await db.exec('rollback'); }
+    }
+  } finally { await db.close(); }
+});

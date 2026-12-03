@@ -48,29 +48,61 @@ export function Customers() {
   </section>;
 }
 
+// One row of the admins table, with its confirmation underneath when asked.
+function StaffRow({ person, number, canRevoke, asking, busy, onAsk, onCancel, onConfirm }) {
+  const name = fullName(person) || 'Administrator';
+  const staff = person.staff;
+  let action = null;
+  if (staff?.self) action = <span className="tg-chip muted">Siz</span>;
+  else if (staff?.owner) action = <span className="tg-chip muted">Ega</span>;
+  else if (staff) action = canRevoke && staff.customerId ? <button type="button" className="tg-chip danger" onClick={onAsk} aria-label={`${name}: adminlikdan olish`}>Olib tashlash</button> : null;
+  else if (person.linked) action = <button type="button" className="tg-chip" onClick={onAsk} aria-label={`${name}: admin qilish`}>Admin qilish</button>;
+  else action = <button type="button" className="tg-chip" disabled aria-label={`${name}: botga ulanmagan`}>Admin qilish</button>;
+  const tag = staff ? <b className="tg-admin-tag">{staff.owner ? 'EGA' : 'ADMIN'}</b> : person.linked ? formatPhone(person.phone) : 'Botga ulanmagan';
+  const question = staff ? `${name} adminlikdan olinsinmi? U endi faqat o‘z mashinalarini ko‘radi.` : `${name} admin qilinsinmi? U barcha mijozlar va mashinalarni ko‘radi va tahrirlay oladi.`;
+  return <>
+    <tr className={staff ? 'admin' : ''}>
+      <td className="tg-num">{number}</td>
+      <td className="tg-name"><span className="tg-person"><span className="tg-mini-ava" aria-hidden="true">{initials(person)}<i className={person.linked ? 'on' : ''} /></span><span><strong>{name}</strong><small>{tag}</small></span></span></td>
+      <td className="tg-cell-action">{action}</td>
+    </tr>
+    {asking && <tr className="tg-ask-row"><td colSpan="3"><div className={`tg-confirm ${staff ? '' : 'calm'}`} role="alert"><p>{question}</p><div>
+      <button type="button" className={staff ? 'tg-danger' : 'tg-primary'} onClick={onConfirm} disabled={busy}>{staff ? 'Ha, olib tashlash' : 'Ha, admin qilish'}</button>
+      <button type="button" className="tg-secondary" onClick={onCancel} disabled={busy}>Yo‘q</button>
+    </div></div></td></tr>}
+  </>;
+}
+
+const staffErrors = {
+  customer_not_linked: 'Mijoz hali botga ulanmagan. Avval u botni ochib, raqamini ulashsin.',
+  cannot_remove_self: 'O‘zingizni adminlikdan olib bo‘lmaydi.',
+  owner_required: 'Adminlarni faqat servis egasi olib tashlay oladi.',
+};
+
 // Admins (/profil/adminlar): the customers table, with "Admin qilish" in place of "Ko‘rish".
-// Only a customer linked to the bot can become an admin; nobody can remove themselves.
+// Any admin may add a linked customer; only the owner removes admins; the owner stays.
 export function StaffManager() {
   const { request, customers, loadCustomers } = useCabinet();
-  const [staff, setStaff] = useState({ kind: 'loading', list: [] });
+  const [staff, setStaff] = useState({ kind: 'loading', list: [], canRevoke: false });
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(PAGE);
   const [asking, setAsking] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState('');
-  const loadStaff = () => { setStaff(current => ({ ...current, kind: 'loading' })); return request('admin-staff').then(data => setStaff({ kind: 'ready', list: data.staff || [] }), () => setStaff(current => ({ ...current, kind: 'error' }))); };
+  const loadStaff = () => {
+    setStaff(current => ({ ...current, kind: 'loading' }));
+    return request('admin-staff').then(data => setStaff({ kind: 'ready', list: data.staff || [], canRevoke: data.canRevoke === true }), () => setStaff(current => ({ ...current, kind: 'error' })));
+  };
   useEffect(() => { loadStaff(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (customers.kind === 'idle') loadCustomers().catch(() => {}); }, [customers.kind, loadCustomers]);
-  // You first, then the other admins, then customers in their usual order.
-  const rank = person => (person.staff?.self ? 2 : person.staff ? 1 : 0);
   const admins = new Map(staff.list.filter(item => item.customerId).map(item => [item.customerId, item]));
-  // Admins without a customer card (for example the owner) still appear at the top.
+  // Admins without a customer card still appear at the top.
   const cardless = staff.list.filter(item => !item.customerId).map((item, index) => ({ id: `staff-${index}`, first_name: item.firstName, last_name: item.lastName, linked: true, staff: item }));
-  const people = [...cardless, ...(customers.data || []).map(customer => ({ ...customer, staff: admins.get(customer.id) || null }))]
-    .sort((a, b) => rank(b) - rank(a));
+  // You first, then the owner, then the other admins, then customers in their usual order.
+  const rank = person => (person.staff?.self ? 3 : person.staff?.owner ? 2 : person.staff ? 1 : 0);
+  const people = [...cardless, ...(customers.data || []).map(customer => ({ ...customer, staff: admins.get(customer.id) || null }))].sort((a, b) => rank(b) - rank(a));
   const list = people.filter(person => normalize(`${fullName(person)} ${person.phone || ''}`).includes(normalize(query)));
-  const shown = list.slice(0, limit);
   const change = async person => {
     const grant = !person.staff;
     setBusy(true); setFailure(''); setNotice('');
@@ -79,29 +111,22 @@ export function StaffManager() {
       await loadStaff();
       setAsking(null);
       setNotice(grant ? `${fullName(person)} endi administrator.` : `${fullName(person)} adminlikdan olindi.`);
-    } catch (error) {
-      setFailure(error.code === 'customer_not_linked' ? 'Mijoz hali botga ulanmagan. Avval u botni ochib, raqamini ulashsin.' : error.code === 'cannot_remove_self' ? 'O‘zingizni adminlikdan olib bo‘lmaydi.' : 'O‘zgarishni saqlab bo‘lmadi. Qayta urinib ko‘ring.');
-    } finally { setBusy(false); }
+    } catch (error) { setFailure(staffErrors[error.code] || 'O‘zgarishni saqlab bo‘lmadi. Qayta urinib ko‘ring.'); }
+    finally { setBusy(false); }
   };
   const loading = (staff.kind === 'loading' && !staff.list.length) || (customers.kind !== 'ready' && !customers.data);
   return <section className="tg-page"><h1 className="tg-title">Adminlar</h1>
-    <p className="tg-muted-note tg-staff-note">Admin barcha mijozlar, mashinalar va xizmat yozuvlarini ko‘radi va tahrirlay oladi.</p>
+    <p className="tg-muted-note tg-staff-note">Admin barcha mijozlar, mashinalar va xizmat yozuvlarini ko‘radi va tahrirlay oladi.{staff.canRevoke ? '' : ' Adminni faqat servis egasi olib tashlay oladi.'}</p>
     <SearchBar value={query} onChange={value => { setQuery(value); setLimit(PAGE); }} placeholder="Mijoz qidirish..." label="Ism yoki telefon bo‘yicha mijoz qidirish" />
     <Notice>{notice}</Notice>
     <Notice kind="error">{failure}</Notice>
     {staff.kind === 'error' || customers.kind === 'error' ? <Failure title="Ro‘yxatni yuklab bo‘lmadi" onRetry={() => { loadStaff(); loadCustomers().catch(() => {}); }} />
       : loading ? <Empty loading title="Yuklanmoqda…" />
       : !list.length ? <Empty title="Mijoz topilmadi" />
-      : <><table className="tg-table tg-staff" aria-label="Adminlar va mijozlar"><tbody>{shown.map((person, index) => {
-        const isAdmin = Boolean(person.staff);
-        const action = person.staff?.self ? <span className="tg-chip muted">Siz</span>
-          : isAdmin ? (person.staff.customerId ? <button type="button" className="tg-chip danger" onClick={() => { setAsking(person.id); setFailure(''); }} aria-label={`${fullName(person)}: adminlikdan olish`}>Olib tashlash</button> : null)
-          : person.linked ? <button type="button" className="tg-chip" onClick={() => { setAsking(person.id); setFailure(''); }} aria-label={`${fullName(person)}: admin qilish`}>Admin qilish</button>
-          : <button type="button" className="tg-chip" disabled aria-label={`${fullName(person)}: botga ulanmagan`}>Admin qilish</button>;
-        const rows = [<tr key={person.id} className={isAdmin ? 'admin' : ''}><td className="tg-num">{index + 1}</td><td className="tg-name"><span className="tg-person"><span className="tg-mini-ava" aria-hidden="true">{initials(person)}<i className={person.linked ? 'on' : ''} /></span><span><strong>{fullName(person) || 'Administrator'}</strong><small>{isAdmin ? <b className="tg-admin-tag">ADMIN</b> : person.linked ? formatPhone(person.phone) : 'Botga ulanmagan'}</small></span></span></td><td className="tg-cell-action">{action}</td></tr>];
-        if (asking === person.id) rows.push(<tr key={`${person.id}-ask`} className="tg-ask-row"><td colSpan="3"><div className={`tg-confirm ${isAdmin ? '' : 'calm'}`} role="alert"><p>{isAdmin ? `${fullName(person)} adminlikdan olinsinmi? U endi faqat o‘z mashinalarini ko‘radi.` : `${fullName(person)} admin qilinsinmi? U barcha mijozlar va mashinalarni ko‘radi va tahrirlay oladi.`}</p><div><button type="button" className={isAdmin ? 'tg-danger' : 'tg-primary'} onClick={() => change(person)} disabled={busy}>{isAdmin ? 'Ha, olib tashlash' : 'Ha, admin qilish'}</button><button type="button" className="tg-secondary" onClick={() => setAsking(null)} disabled={busy}>Yo‘q</button></div></div></td></tr>);
-        return rows;
-      })}</tbody></table>{list.length > limit && <button type="button" className="tg-more" onClick={() => setLimit(value => value + PAGE)}>Yana....</button>}</>}
+      : <><table className="tg-table tg-staff" aria-label="Adminlar va mijozlar"><tbody>{list.slice(0, limit).map((person, index) => (
+        <StaffRow key={person.id} person={person} number={index + 1} canRevoke={staff.canRevoke} asking={asking === person.id} busy={busy}
+          onAsk={() => { setAsking(person.id); setFailure(''); }} onCancel={() => setAsking(null)} onConfirm={() => change(person)} />
+      ))}</tbody></table>{list.length > limit && <button type="button" className="tg-more" onClick={() => setLimit(value => value + PAGE)}>Yana....</button>}</>}
   </section>;
 }
 

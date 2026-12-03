@@ -1,5 +1,23 @@
 # Avto ilovasi — qarorlar va bosqichlar
 
+## Production tekshiruvi tuzatishlari — 2026-12-03
+
+- Servis egasi: birinchi admin `is_owner`. Har qanday admin admin qo‘sha oladi,
+  lekin faqat ega olib tashlaydi; egani hech kim olib tashlay olmaydi (bazadagi
+  o‘chirish so‘rovi ham `is_owner=false` sharti bilan).
+- Supabase bir so‘rovga ko‘pi bilan 1000 qator qaytaradi: uzun ro‘yxatlar
+  sahifalab o‘qiladi; mijozlar soni yuklab olinmasdan sanaladi.
+- `latest_service_records` ko‘rinishi har mashina va xizmatning oxirgi yozuvini
+  beradi: bosh sahifa va eslatmalar butun tarixni yuklamaydi.
+- Telegram vaqtincha javob bermasa, eslatma bir marta qayta yuboriladi; baribir
+  bo‘lmasa, keyingi kunga qoldiriladi (yo‘qolmaydi). Bot bloklangan bo‘lsa —
+  yakuniy.
+- Ertalabki ishdan keyin «bugun» deb kiritilgan xizmat ertasi kuni eslatiladi.
+- Cron siri: noto‘g‘ri ko‘rinishdagi qiymat bazaga bormaydi, to‘g‘risi 5 daqiqa
+  xotirada saqlanadi.
+- Adminlikdan olingan odamning ochiq ilovasi birinchi amalda mijoz ko‘rinishiga
+  o‘tadi.
+
 ## Telegram eslatmalari va adminlarni ilovadan boshqarish — 2026-11-28
 
 - Har kuni 9:00 da (Toshkent) Supabase cron `telegram-bot` funksiyasini

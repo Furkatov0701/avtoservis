@@ -348,6 +348,21 @@ test('tire records store each wheel’s next date and reject invalid wheel data'
   assert.equal(inserted[1].tire_positions, null); assert.equal(inserted[1].next_due_on, '2026-11-10');
 });
 
+// Stand-in for the latest_service_records view (the real view is checked against PostgreSQL in rls.test.js):
+// newest record per vehicle and service, due-date filters, flat car and customer columns, paging.
+function fakeLatestView(records, url) {
+  const latest = new Map();
+  for (const r of [...records].sort((a, b) => b.performed_on.localeCompare(a.performed_on) || String(b.created_at || '').localeCompare(String(a.created_at || '')))) {
+    if (!latest.has(`${r.vehicle_id}:${r.service_type}`)) latest.set(`${r.vehicle_id}:${r.service_type}`, r);
+  }
+  const filters = url.searchParams.getAll('next_due_on');
+  const rows = [...latest.values()].filter(r => filters.every(f => r.next_due_on && (f.startsWith('gte.') ? r.next_due_on >= f.slice(4) : r.next_due_on <= f.slice(4))))
+    .sort((a, b) => a.next_due_on.localeCompare(b.next_due_on) || a.id.localeCompare(b.id))
+    .map(r => { const v = r.vehicles || {}; const c = v.customers || {}; return { id: r.id, vehicle_id: r.vehicle_id, service_type: r.service_type, performed_on: r.performed_on, next_due_on: r.next_due_on, vehicle_make: v.make, vehicle_model: v.model, vehicle_plate: v.plate, customer_id: c.id, customer_first_name: c.first_name, customer_last_name: c.last_name, customer_phone: c.phone, customer_telegram_user_id: c.telegram_user_id ?? null, customer_reminders_enabled: c.reminders_enabled ?? true }; });
+  const offset = Number(url.searchParams.get('offset')) || 0;
+  return rows.slice(offset, offset + (Number(url.searchParams.get('limit')) || rows.length));
+}
+
 test('admin overview counts only the latest record per vehicle and service and is admin-only', async () => {
   const initData = await signedInitData();
   const day = offset => new Date(Date.now() + 5 * 3600 * 1000 + offset * 86400000).toISOString().slice(0, 10);
@@ -360,12 +375,15 @@ test('admin overview counts only the latest record per vehicle and service and i
     // Superseded: an older oil record that was overdue must not be counted again.
     { id: 'r0', vehicle_id: vehicle.id, service_type: 'engine_oil', performed_on: day(-200), next_due_on: day(-100), vehicles: vehicle },
   ];
-  const handler = admin => createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async target => {
-    const path = new URL(target).pathname;
+  const seen = [];
+  const handler = admin => createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
+    const url = new URL(target); const path = url.pathname;
+    seen.push(`${options.method} ${path}${url.searchParams.has('telegram_user_id') ? ' (actor)' : ''}`);
     if (path.endsWith('/telegram_profiles')) return new Response('', { status: 201 });
     if (path.endsWith('/service_staff')) return json(admin ? [{ role: 'admin' }] : []);
-    if (path.endsWith('/customers')) return json(new URL(target).searchParams.has('telegram_user_id') ? [] : [{ id: owner.id }, { id: 'x' }]);
-    if (path.endsWith('/service_records')) return json(records);
+    if (path.endsWith('/customers') && options.method === 'HEAD') return new Response(null, { status: 200, headers: { 'content-range': '0-0/2' } });
+    if (path.endsWith('/customers')) return json([]);
+    if (path.endsWith('/latest_service_records')) return json(fakeLatestView(records, url));
     throw new Error('unexpected target');
   } });
   assert.equal((await handler(false)(request({ action: 'admin-overview', initData }))).status, 403);
@@ -373,6 +391,28 @@ test('admin overview counts only the latest record per vehicle and service and i
   assert.deepEqual(data.stats, { customers: 2, thisWeek: 1, overdue: 1 });
   assert.deepEqual(data.due.map(item => [item.id, item.days]), [['r1', -8], ['r2', 5]]);
   assert.equal(data.due[0].customer.first_name, 'Ali');
+  // The customer count is a HEAD request: no customer rows are downloaded.
+  assert.equal(seen.includes('GET /rest/v1/customers'), false);
+  assert.equal(seen.includes('HEAD /rest/v1/customers'), true);
+});
+
+test('long lists are read page by page, because Supabase returns at most 1000 rows per request', async () => {
+  const initData = await signedInitData();
+  const all = Array.from({ length: 2345 }, (_, i) => ({ id: `id-${String(i).padStart(5, '0')}`, first_name: 'M', last_name: '', phone: '', telegram_user_id: null, created_at: '2026-01-01' }));
+  const pages = [];
+  const handler = createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
+    const url = new URL(target); const path = url.pathname;
+    if (path.endsWith('/telegram_profiles')) return new Response('', { status: 201 });
+    if (path.endsWith('/service_staff')) return json([{ role: 'admin' }]);
+    if (url.searchParams.has('telegram_user_id')) return json([]);
+    const limit = Math.min(Number(url.searchParams.get('limit')) || 1000, 1000); const offset = Number(url.searchParams.get('offset')) || 0;
+    pages.push(offset);
+    return json(all.slice(offset, offset + limit));
+  } });
+  const data = await (await handler(request({ action: 'admin-dashboard', initData }))).json();
+  assert.equal(data.customers.length, 2345);
+  assert.deepEqual(pages, [0, 1000, 2000]);
+  assert.equal(new Set(data.customers.map(row => row.id)).size, 2345);
 });
 
 function adminRecordFixture(existingRecord) {
@@ -525,19 +565,22 @@ test('admins correct or delete a customer; phones stay unique and Telegram ids s
 });
 
 // In-memory stand-in for the reminder tables and Telegram's sendMessage.
-function reminderFixture({ records = [], staff = [], secret = 'c'.repeat(64), blocked = [] } = {}) {
-  const state = { reminders: [], digests: [], sent: [], patches: [] };
+function reminderFixture({ records = [], staff = [], secret = 'c'.repeat(64), blocked = [], down = [] } = {}) {
+  const state = { reminders: [], digests: [], sent: [], patches: [], deletes: [], secretReads: 0, attempts: 0 };
   const handler = createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
     const url = new URL(target); const path = url.pathname; const body = options.body ? JSON.parse(options.body) : null;
     if (url.hostname === 'api.telegram.org') {
+      state.attempts++;
       if (blocked.includes(body.chat_id)) return new Response(JSON.stringify({ ok: false }), { status: 403 });
+      if (down.includes(body.chat_id)) return new Response(JSON.stringify({ ok: false }), { status: 502 });
       state.sent.push(body); return json({ ok: true, result: { message_id: 1 } });
     }
-    if (path.endsWith('/avto_internal_secrets')) return json(secret ? [{ value: secret }] : []);
-    if (path.endsWith('/service_records')) return json(records);
+    if (path.endsWith('/avto_internal_secrets')) { state.secretReads++; return json(secret ? [{ value: secret }] : []); }
+    if (path.endsWith('/latest_service_records')) return json(fakeLatestView(records, url));
     if (path.endsWith('/service_staff')) return json(staff.filter(row => row.digest_enabled !== false).map(row => ({ telegram_user_id: row.telegram_user_id })));
     const claim = (table, keyOf) => {
       if (options.method === 'PATCH') { state.patches.push(`${path.split('/').at(-1)}${decodeURIComponent(url.search)}`); return new Response(null, { status: 204 }); }
+      if (options.method === 'DELETE') { const query = decodeURIComponent(url.search); state.deletes.push(`${path.split('/').at(-1)}${query}`); table.splice(0, table.length, ...table.filter(row => !query.includes(String(row.record_id ?? row.telegram_user_id)))); return new Response(null, { status: 204 }); }
       const fresh = body.filter(row => !table.some(old => keyOf(old) === keyOf(row)));
       table.push(...fresh); return json(fresh);
     };
@@ -586,7 +629,10 @@ test('customers get one message a week before and one the day before; never twic
   assert.equal(state.sent[0].text.indexOf('Balonlar') < state.sent[0].text.indexOf('Motor moyi'), true);
   assert.equal(state.sent[0].reply_markup.inline_keyboard[0][0].web_app.url, 'https://example.com/app/');
   assert.deepEqual(state.reminders.map(row => `${row.record_id}:${row.stage}`).sort(), ['r1:week', 'r2:day']);
-  assert.equal(state.patches.filter(item => item.startsWith('service_reminders')).length, 2);
+  // One request marks both reminders of the customer as delivered.
+  assert.equal(state.patches.filter(item => item.startsWith('service_reminders')).length, 1);
+  assert.match(state.patches[0], /record_id\.eq\.r1,stage\.eq\.week/);
+  assert.match(state.patches[0], /record_id\.eq\.r2,stage\.eq\.day/);
   // A second run the same day (or a retried job) sends nothing.
   assert.deepEqual(await (await run()).json().then(data => data.customers), 0);
   assert.equal(state.sent.length, 1);
@@ -612,7 +658,9 @@ test('a customer who blocked the bot does not stop the others and is not marked 
   assert.equal(result.customers, 1);
   assert.deepEqual(state.sent.map(item => item.chat_id), [502]);
   assert.equal(state.patches.length, 1);
-  assert.match(state.patches[0], /record_id=eq\.r2/);
+  assert.match(state.patches[0], /record_id\.eq\.r2/);
+  // Blocked is final: the claim stays, nobody retries tomorrow.
+  assert.equal(state.deletes.length, 0);
 });
 
 test('admins get one morning call list a day, overdue first, with phone numbers; switched-off admins get none', async () => {
@@ -637,17 +685,17 @@ test('admins get one morning call list a day, overdue first, with phone numbers;
 });
 
 // Mini App actions for settings and admin management.
-function staffFixture({ admin = true, actorId = 456, customers = [], staff = [] } = {}) {
+function staffFixture({ admin = true, owner = false, actorId = 456, customers = [], staff = [] } = {}) {
   const state = { customers: customers.map(row => ({ ...row })), staff: staff.map(row => ({ ...row })), writes: [] };
   const handler = createEdgeHandler({ env: name => ({ ...values, SUPABASE_SERVICE_ROLE_KEY: 'service-role-test-key' })[name], fetcher: async (target, options) => {
     const url = new URL(target); const path = url.pathname; const params = url.searchParams; const body = options.body ? JSON.parse(options.body) : null;
     if (path.endsWith('/telegram_profiles')) return new Response('', { status: 201 });
     if (options.method !== 'GET') state.writes.push({ method: options.method, table: path.split('/').at(-1), search: decodeURIComponent(url.search), body });
     if (path.endsWith('/service_staff')) {
-      if (params.get('telegram_user_id') === `eq.${actorId}` && options.method === 'GET') return json(admin ? [{ role: 'admin', digest_enabled: true }] : []);
+      if (params.get('telegram_user_id') === `eq.${actorId}` && options.method === 'GET') return json(admin ? [{ role: 'admin', digest_enabled: true, is_owner: owner }] : []);
       if (options.method === 'GET') return json(state.staff.map(row => ({ ...row, telegram_profiles: { first_name: 'Tg', last_name: String(row.telegram_user_id) } })));
       if (options.method === 'POST') { body.forEach(row => { if (!state.staff.some(old => old.telegram_user_id === row.telegram_user_id)) state.staff.push(row); }); return new Response('', { status: 201 }); }
-      if (options.method === 'DELETE') { const id = Number(params.get('telegram_user_id').slice(3)); state.staff = state.staff.filter(row => row.telegram_user_id !== id); return new Response(null, { status: 204 }); }
+      if (options.method === 'DELETE') { const id = Number(params.get('telegram_user_id').slice(3)); const keepOwner = params.get('is_owner') === 'eq.false'; state.staff = state.staff.filter(row => row.telegram_user_id !== id || (keepOwner && row.is_owner)); return new Response(null, { status: 204 }); }
       return new Response(null, { status: 204 });
     }
     if (path.endsWith('/customers')) {
@@ -683,18 +731,20 @@ test('customers switch their own reminders; admins their own summary; values mus
   assert.deepEqual(admin.state.writes.at(-1), { method: 'PATCH', table: 'service_staff', search: '?telegram_user_id=eq.456', body: { digest_enabled: false } });
 });
 
-test('admins add and remove admins by customer card; only linked customers; nobody removes themselves', async () => {
+test('admins: any admin adds one; only the owner removes; nobody removes the owner or themselves', async () => {
   const initData = await signedInitData();
   const customers = [
     { id: ownId, first_name: 'Bosh', last_name: 'Admin', telegram_user_id: 456 },
     { id: otherId, first_name: 'Shohruh', last_name: 'I', telegram_user_id: 777 },
     { id: carId, first_name: 'Vali', last_name: '', telegram_user_id: null },
   ];
+  const staff = [{ telegram_user_id: 456, created_at: '1', is_owner: true }, { telegram_user_id: 999, created_at: '2', is_owner: false }];
   assert.equal((await staffFixture({ admin: false, customers }).handler(request({ action: 'admin-grant-staff', initData, customerId: otherId }))).status, 403);
   assert.equal((await staffFixture({ admin: false, customers }).handler(request({ action: 'admin-staff', initData }))).status, 403);
-  const { handler, state } = staffFixture({ customers, staff: [{ telegram_user_id: 456, created_at: '1' }, { telegram_user_id: 999, created_at: '2' }] });
+  const { handler, state } = staffFixture({ owner: true, customers, staff });
   const list = await (await handler(request({ action: 'admin-staff', initData }))).json();
-  assert.deepEqual(list.staff, [{ customerId: ownId, firstName: 'Bosh', lastName: 'Admin', self: true }, { customerId: null, firstName: 'Tg', lastName: '999', self: false }]);
+  assert.equal(list.canRevoke, true);
+  assert.deepEqual(list.staff, [{ customerId: ownId, firstName: 'Bosh', lastName: 'Admin', owner: true, self: true }, { customerId: null, firstName: 'Tg', lastName: '999', owner: false, self: false }]);
   assert.equal(JSON.stringify(list).includes('456'), false);
   const unlinked = await handler(request({ action: 'admin-grant-staff', initData, customerId: carId }));
   assert.equal(unlinked.status, 409);
@@ -702,13 +752,48 @@ test('admins add and remove admins by customer card; only linked customers; nobo
   assert.equal((await handler(request({ action: 'admin-grant-staff', initData, customerId: 'x' }))).status, 400);
   assert.equal((await handler(request({ action: 'admin-grant-staff', initData, customerId: otherId }))).status, 200);
   assert.deepEqual(state.writes.at(-1).body, [{ telegram_user_id: 777, role: 'admin' }]);
-  assert.equal(state.staff.some(row => row.telegram_user_id === 777), true);
   const self = await handler(request({ action: 'admin-revoke-staff', initData, customerId: ownId }));
   assert.equal(self.status, 409);
   assert.equal((await self.json()).error, 'cannot_remove_self');
   assert.equal((await handler(request({ action: 'admin-revoke-staff', initData, customerId: otherId }))).status, 200);
-  assert.deepEqual([state.writes.at(-1).method, state.writes.at(-1).search], ['DELETE', '?telegram_user_id=eq.777']);
+  // The delete itself refuses owners, even if a request raced past the checks.
+  assert.deepEqual([state.writes.at(-1).method, state.writes.at(-1).search], ['DELETE', '?telegram_user_id=eq.777&is_owner=eq.false']);
   assert.equal(state.staff.some(row => row.telegram_user_id === 777), false);
+
+  // A regular admin can add, but cannot remove anybody — least of all the owner.
+  const regular = staffFixture({ owner: false, actorId: 456, customers: [{ ...customers[0], telegram_user_id: 456 }, { ...customers[1], telegram_user_id: 111 }], staff: [{ telegram_user_id: 111, is_owner: true, created_at: '0' }, { telegram_user_id: 456, is_owner: false, created_at: '1' }] });
+  assert.equal((await (await regular.handler(request({ action: 'admin-staff', initData }))).json()).canRevoke, false);
+  const refused = await regular.handler(request({ action: 'admin-revoke-staff', initData, customerId: otherId }));
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error, 'owner_required');
+  assert.equal(regular.state.staff.some(row => row.telegram_user_id === 111), true);
+  assert.equal(regular.state.writes.some(write => write.method === 'DELETE'), false);
+});
+
+test('reminder job: a temporary Telegram failure releases the claim so tomorrow retries; the secret is cached and malformed guesses never reach the database', async () => {
+  const records = [rec('r1', 'engine_oil', tashkentDay(3), owner(501), 'v1'), rec('r2', 'engine_oil', tashkentDay(3), owner(502), 'v2')];
+  const { run, state } = reminderFixture({ records, down: [501] });
+  const result = await (await run()).json();
+  assert.equal(result.customers, 1);
+  assert.equal(state.attempts, 3); // 501 tried twice, 502 once
+  assert.equal(state.deletes.length, 1);
+  assert.match(state.deletes[0], /record_id\.eq\.r1/);
+  assert.deepEqual(state.reminders.map(row => row.record_id), ['r2']);
+  // Next run: 501's reminder is claimed again; 502 is not repeated.
+  await run();
+  assert.equal(state.sent.filter(item => item.chat_id === 502).length, 1);
+  for (const guess of ['x', 'C'.repeat(64), 'c'.repeat(63), `${'c'.repeat(64)}0`]) assert.equal((await run({ 'x-avto-cron-secret': guess })).status, 401);
+  assert.equal(state.secretReads, 1);
+});
+
+test('a service entered after the morning run with "today" as its date is still reminded the next morning', async () => {
+  const { run, state } = reminderFixture({ records: [rec('r1', 'tint', tashkentDay(-1), owner(501))] });
+  await run();
+  assert.equal(state.sent.length, 1);
+  assert.match(state.sent[0].text, /1 kun o‘tdi/);
+  assert.deepEqual(state.reminders.map(row => row.stage), ['day']);
+  const older = reminderFixture({ records: [rec('r1', 'tint', tashkentDay(-2), owner(501))] });
+  assert.equal((await (await older.run()).json()).customers, 0);
 });
 
 test('bot messages escape names and car details typed by people (Telegram HTML)', () => {

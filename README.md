@@ -144,6 +144,12 @@ Testlar Telegram initData tekshiruvi, Edge Function xavfsizligi, admin ruxsatlar
 3. SQL Editor’da `supabase/reminder-cron.sql` (har kuni 9:00 Toshkent).
 4. `npm run build:telegram` buildini GitHub Pages’ga nashr qilish.
 
+## Ega va tezlik yangilanishi (2026-12-03)
+
+1. SQL Editor’da `supabase/migrations/202612030001_owner_and_latest_records.sql` (natijada ega — siz).
+2. `supabase/dashboard/telegram-bot.ts`ni Deploy qilish.
+3. Pages’ni nashr qilish.
+
 ## Qolgan rivojlantirish ishlari
 
 - Market bo‘limi (katalog va buyurtma).
